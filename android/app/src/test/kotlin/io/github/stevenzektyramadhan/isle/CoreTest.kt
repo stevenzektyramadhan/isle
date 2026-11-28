@@ -36,6 +36,8 @@ class CoreTest {
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.classify("http://example.test", private) }
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.classify("http://localhost/", public) }
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.classify("http://127.1/") }
+        assertThrows(ExtractorError.Unsupported::class.java) { InputClassifier.classify("https://youtu.be/abc extra text", public) }
+        assertThrows(ExtractorError.Unsupported::class.java) { InputClassifier.classify("https:///missing-host", public) }
         assertThrows(ExtractorError.EmptyInput::class.java) { InputClassifier.classify(" ", public) }
         assertEquals(canonicalTitle("@coldplay - Yellow (Lyrics)"), canonicalTitle("Coldplay - Yellow [Official]"))
     }

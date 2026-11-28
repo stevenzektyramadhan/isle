@@ -38,6 +38,7 @@ class ExtractorRepository private constructor(
     private val timing: Timing,
     private val spotify: SpotifyResolver = SpotifyResolver(),
     private val newPipe: suspend (String) -> StreamInfo? = NewPipeResolver::resolve,
+    private val newPipeTrack: suspend (String) -> TrackItem? = NewPipeResolver::resolveTrack,
 ) {
     private constructor(context: Context, scope: CoroutineScope, available: BooleanArray) : this(scope.async(Dispatchers.IO) {
         try {
@@ -50,7 +51,13 @@ class ExtractorRepository private constructor(
 
     constructor(context: Context, scope: CoroutineScope) : this(context, scope, booleanArrayOf(false))
 
-    internal constructor(timing: Timing = Timing({ System.nanoTime() / 1_000_000 }, {}), spotify: SpotifyResolver = SpotifyResolver(), newPipe: suspend (String) -> StreamInfo? = { null }, invocation: suspend (String, List<String>) -> String) : this(CompletableDeferred(Unit), { true }, invocation, timing, spotify, newPipe)
+    internal constructor(
+        timing: Timing = Timing({ System.nanoTime() / 1_000_000 }, {}),
+        spotify: SpotifyResolver = SpotifyResolver(),
+        newPipe: suspend (String) -> StreamInfo? = { null },
+        newPipeTrack: suspend (String) -> TrackItem? = { null },
+        invocation: suspend (String, List<String>) -> String,
+    ) : this(CompletableDeferred(Unit), { true }, invocation, timing, spotify, newPipe, newPipeTrack)
 
     suspend fun isAvailable(): Boolean { ready.await(); return availability() }
 
@@ -69,10 +76,23 @@ class ExtractorRepository private constructor(
         return listOfNotNull(run("ytsearch3:$query", listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "--print", SEARCH_FORMAT)).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
     }
 
+    private suspend fun resolveDirectUrl(url: String): List<TrackItem> {
+        if (isYouTubeUrl(url)) {
+            try {
+                newPipeTrack(url)?.let { return listOf(it) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        return listOfNotNull(run(url, listOf("--no-playlist", "--print", METADATA_FORMAT)).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
+    }
+
     suspend fun resolveInputs(input: String): List<TrackItem> = timing.measure(Timing.Stage.METADATA) { withContext(Dispatchers.IO) {
         when (val kind = InputClassifier.classify(input)) {
             is InputKind.SearchQuery -> searchFirstTrack(kind.value)
-            is InputKind.DirectUrl -> listOfNotNull(run(kind.value, listOf("--no-playlist", "--print", METADATA_FORMAT)).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
+            is InputKind.DirectUrl -> resolveDirectUrl(kind.value)
             is InputKind.YouTubePlaylist -> run(kind.value, listOf("--flat-playlist", "--playlist-end", "200", "--print", PLAYLIST_FORMAT)).lineSequence().mapNotNull(::parseFlatPlaylistLine).take(200).toList()
             is InputKind.SpotifyUrl -> spotify.resolve(kind.value) { query -> searchFirstTrack(query) }
         }.ifEmpty { throw ExtractorError.NoResults }
@@ -81,8 +101,7 @@ class ExtractorRepository private constructor(
     suspend fun fetchRelated(anchor: TrackItem): List<TrackItem> = withContext(Dispatchers.IO) {
         val search = "ytsearch50:${anchor.title} ${anchor.artist ?: ""} audio"
         val searchArgs = listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "--print", SEARCH_FORMAT)
-        val host = try { URI(anchor.originalUrl).host?.lowercase() } catch (_: java.net.URISyntaxException) { null }
-        val youtube = host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true
+        val youtube = isYouTubeUrl(anchor.originalUrl)
         val safeId = anchor.id.matches(Regex("[A-Za-z0-9_-]+"))
         val raw = if (youtube && safeId) {
             try {
@@ -99,8 +118,7 @@ class ExtractorRepository private constructor(
 
     suspend fun resolveStream(track: TrackItem, finalOnly: Boolean = false): ResolvedStream {
         withContext(Dispatchers.IO) { InputClassifier.classify(track.originalUrl) }
-        val host = try { URI(track.originalUrl).host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.') } catch (_: java.net.URISyntaxException) { null }
-        if (!finalOnly && (host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true)) {
+        if (!finalOnly && isYouTubeUrl(track.originalUrl)) {
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
             try {
@@ -144,6 +162,11 @@ class ExtractorRepository private constructor(
             finally { timing.record(stage, outcome, started) }
         }
         throw lastError ?: ExtractorError.NoResults
+    }
+
+    private fun isYouTubeUrl(raw: String): Boolean {
+        val host = try { URI(raw).host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.') } catch (_: java.net.URISyntaxException) { null }
+        return host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true
     }
 
     private suspend fun run(target: String, args: List<String>): String {

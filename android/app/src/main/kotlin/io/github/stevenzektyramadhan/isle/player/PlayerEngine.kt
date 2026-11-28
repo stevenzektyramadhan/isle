@@ -10,7 +10,6 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -21,10 +20,14 @@ import com.google.common.util.concurrent.ListenableFuture
 import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ExtractorRepository
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
+import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
 import io.github.stevenzektyramadhan.isle.data.settings.DataStoreSettings
 import io.github.stevenzektyramadhan.isle.model.*
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
+import okhttp3.OkHttpClient
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -37,9 +40,10 @@ class PlayerEngine internal constructor(private val context: Context) {
         .setLooper(Looper.getMainLooper())
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 30_000, 500, 1_000)
+                .setBufferDurationsMs(25_000, 60_000, 2_500, 5_000)
                 .build()
         )
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         .setHandleAudioBecomingNoisy(true)
         .build()
@@ -54,6 +58,16 @@ class PlayerEngine internal constructor(private val context: Context) {
     private var readyStarted: Long? = null
     private var progressJob: Job? = null
     private val recovery = PlaybackRecovery()
+    private val streamClient = OkHttpClient.Builder()
+        .dns(SpotifyDns())
+        .proxy(Proxy.NO_PROXY)
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        .fastFallback(true)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
     private val coordinator: PlaybackCoordinator = PlaybackCoordinator(extractor, scope, object : PlaybackOutput {
         override suspend fun connect() {
             Timing.android.measure(Timing.Stage.SERVICE_CONNECTION) {
@@ -127,14 +141,14 @@ class PlayerEngine internal constructor(private val context: Context) {
     private fun installStream(track: TrackItem, resolved: ResolvedStream, current: Long) {
         foregroundStartBlocked = false
         finishReadyTiming(Timing.Outcome.CANCELLED)
-        val factory = DefaultHttpDataSource.Factory()
+        val factory = OkHttpHttpDataSource.Factory(streamClient)
         resolved.stream.userAgent?.let { factory.setUserAgent(it) }
         val mediaId = (++mediaSequence).toString()
         val item = MediaItem.Builder().setMediaId(mediaId).setUri(resolved.stream.url)
             .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build()).build()
         mediaGeneration = current
         recovery.start(track, current, mediaId, resolved.finalStrategy)
-        player.setMediaSource(ProgressiveMediaSource.Factory(factory).createMediaSource(item))
+        player.setMediaSource(ProgressiveMediaSource.Factory(ChunkedHttpDataSource.Factory(factory)).createMediaSource(item))
         readyStarted = Timing.android.start()
         player.prepare()
     }

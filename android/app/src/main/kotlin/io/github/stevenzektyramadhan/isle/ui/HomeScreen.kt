@@ -220,6 +220,7 @@ fun HomeScreen(
                                             ?.getItemAt(0)
                                             ?.coerceToText(context)
                                             ?.toString()
+                                            ?.replace(Regex("[\\r\\n]+"), " ")
                                             ?.trim()
                                             ?.takeIf { it.isNotEmpty() }
                                         if (pasted != null) onInputChange(pasted)

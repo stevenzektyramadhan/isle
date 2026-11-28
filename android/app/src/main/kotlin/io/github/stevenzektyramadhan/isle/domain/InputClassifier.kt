@@ -36,8 +36,10 @@ object InputClassifier {
         if (input.isEmpty()) throw ExtractorError.EmptyInput
         if (!input.startsWith("http://") && !input.startsWith("https://") && !input.startsWith("spotify:")) return InputKind.SearchQuery(input)
         if (!input.startsWith("spotify:")) {
-            val host = try { URI(input).host?.trim('[', ']') } catch (_: Exception) { null }
-            if (host == null) throw ExtractorError.PrivateNetwork
+            val uri = try { URI(input) } catch (_: Exception) { null } ?: throw ExtractorError.Unsupported
+            val authority = uri.authority
+            if (authority.isNullOrBlank()) throw ExtractorError.Unsupported
+            val host = uri.host?.trim('[', ']')?.takeIf { it.isNotEmpty() } ?: throw ExtractorError.PrivateNetwork
             validateHost(host, resolve)
         }
         return when {

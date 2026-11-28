@@ -11,7 +11,10 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
+import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 
 class NewPipeDownloaderTest {
     private fun request(url: String) = Request.newBuilder().get(url).build()
@@ -81,5 +84,17 @@ class NewPipeDownloaderTest {
         assertEquals(11, seen.size)
         assertNull(seen[1].header("Authorization"))
         assertNull(seen[1].header("Cookie"))
+    }
+
+    @Test fun streamSelectorPrefersProgressiveM4aOverHigherBitrateOtherFormats() {
+        val dashM4a = AudioStream.Builder().setId("dash").setContent("https://example.com/dash", true)
+            .setMediaFormat(MediaFormat.M4A).setDeliveryMethod(DeliveryMethod.DASH).setAverageBitrate(256).build()
+        val progressiveOpus = AudioStream.Builder().setId("opus").setContent("https://example.com/opus", true)
+            .setMediaFormat(MediaFormat.WEBMA_OPUS).setDeliveryMethod(DeliveryMethod.PROGRESSIVE_HTTP).setAverageBitrate(160).build()
+        val progressiveM4a = AudioStream.Builder().setId("m4a").setContent("https://example.com/m4a", true)
+            .setMediaFormat(MediaFormat.M4A).setDeliveryMethod(DeliveryMethod.PROGRESSIVE_HTTP).setAverageBitrate(128).build()
+        assertEquals("https://example.com/m4a", NewPipeResolver.selectAudioStream(listOf(dashM4a, progressiveOpus, progressiveM4a))?.content)
+        assertEquals("https://example.com/opus", NewPipeResolver.selectAudioStream(listOf(dashM4a, progressiveOpus))?.content)
+        assertEquals("https://example.com/dash", NewPipeResolver.selectAudioStream(listOf(dashM4a))?.content)
     }
 }

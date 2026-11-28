@@ -218,4 +218,20 @@ class ExtractorRepositoryTest {
         repository.fetchRelated(anchor.copy(id = "a&list=evil"))
         assertEquals(listOf("ytsearch50:Song (Official) Artist audio"), targets)
     }
+
+    @Test fun directYoutubeUrlPrefersNewPipeTrackAndFallsBackToYtDlp() = runBlocking {
+        val publicTrack = TrackItem("abc123", "Direct Title", "Channel", "https://www.youtube.com/watch?v=abc123", 180)
+        var ytDlpCalls = 0
+        val fastRepo = ExtractorRepository(newPipeTrack = { publicTrack }) { _, _ -> ytDlpCalls++; "" }
+        assertEquals(listOf(publicTrack), fastRepo.resolveInputs("https://youtu.be/abc123"))
+        assertEquals(0, ytDlpCalls)
+
+        val fallbackRepo = ExtractorRepository(newPipeTrack = { throw IllegalStateException("newpipe error") }) { _, _ ->
+            ytDlpCalls++
+            "abc123:::Fallback Title:::Artist:::https://www.youtube.com/watch?v=abc123:::200"
+        }
+        val resolved = fallbackRepo.resolveInputs("https://youtu.be/abc123")
+        assertEquals(1, ytDlpCalls)
+        assertEquals("Fallback Title", resolved.single().title)
+    }
 }
