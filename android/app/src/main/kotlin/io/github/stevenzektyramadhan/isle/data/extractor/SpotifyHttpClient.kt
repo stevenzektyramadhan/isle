@@ -1,6 +1,7 @@
 package io.github.stevenzektyramadhan.isle.data.extractor
 
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
+import io.github.stevenzektyramadhan.isle.domain.InputClassifier
 import java.io.IOException
 import java.net.InetAddress
 import java.net.Proxy
@@ -26,11 +27,14 @@ internal class SpotifyDns(private val resolve: (String) -> List<InetAddress> = {
         if (addresses.isEmpty()) throw UnknownHostException("No DNS answers")
         if (addresses.any { address ->
             val bytes = address.address.map { it.toInt() and 255 }
-            address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress || address.isMulticastAddress ||
-                if (bytes.size == 4) bytes[0] == 0 || bytes[0] >= 224 || (bytes[0] == 100 && bytes[1] in 64..127)
-                else bytes[0] and 0xfe == 0xfc
+            InputClassifier.nonUlaPrivateAddress(address) || address.isMulticastAddress ||
+                (bytes.size == 4 && (bytes[0] == 0 || bytes[0] >= 224))
         }) throw UnsafeSpotifyAddress()
-        return addresses
+        // Carrier DNS64/CLAT networks (e.g. fd00:aa::) can return ULA IPv6 records alongside public IPv4;
+        // strip ULA answers so OkHttp connects only to genuine public addresses and still rejects ULA-only hosts.
+        val publicAddresses = addresses.filterNot(InputClassifier::isIpv6Ula)
+        if (publicAddresses.isEmpty()) throw UnsafeSpotifyAddress()
+        return publicAddresses
     }
 }
 

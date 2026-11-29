@@ -78,9 +78,11 @@ class SpotifyResolverTest {
         val dns = SpotifyDns { lookup++; if (lookup == 1) listOf(public) else listOf(public, private) }
         assertEquals(listOf(public), dns.lookup("open.spotify.com"))
         try { dns.lookup("open.spotify.com"); fail("rebound DNS accepted") } catch (_: UnsafeSpotifyAddress) { }
-        for (ip in listOf("0.0.0.0", "10.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.0.1", "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "::ffff:127.0.0.1")) {
+        for (ip in listOf("0.0.0.0", "10.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.0.1", "100.64.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "fd00:aa::1", "::ffff:127.0.0.1")) {
             try { SpotifyDns { listOf(InetAddress.getByName(ip)) }.lookup("open.spotify.com"); fail("accepted $ip") } catch (_: UnsafeSpotifyAddress) { }
         }
+        val carrierUla = InetAddress.getByName("fd00:aa::1")
+        assertEquals(listOf(public), SpotifyDns { listOf(public, carrierUla) }.lookup("www.youtube.com"))
         for (host in listOf("localhost", "a.localhost", "router.local", "service.internal")) {
             try { SpotifyDns { fail("local name reached DNS"); emptyList() }.lookup(host); fail("accepted $host") } catch (_: UnsafeSpotifyAddress) { }
         }

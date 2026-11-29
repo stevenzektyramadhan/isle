@@ -627,4 +627,50 @@ class PlaybackCoordinatorTest {
             } finally { coordinator.release() }
         }
     }
+
+    @Test fun manualActivationPreservesSpecificExtractorErrorsAndPlayerDiagnosticDetail() = runBlocking {
+        for ((error, expectedMessage) in listOf(
+            ExtractorError.Timeout to "Request timed out",
+            ExtractorError.MissingBinary to "yt-dlp is unavailable",
+            ExtractorError.PrivateNetwork to "Private network addresses are not allowed",
+            ExtractorError.Failed to "Playback failed",
+        )) {
+            val source = ExtractorRepository { _, args ->
+                if ("-j" in args) throw error
+                "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+            }
+            val coordinator = PlaybackCoordinator(source, this, Output())
+            try {
+                coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+                coordinator.settled()
+                assertEquals(expectedMessage, coordinator.state.value.statusMessage)
+                assertFalse(coordinator.state.value.statusDetail.isNullOrBlank())
+            } finally { coordinator.release() }
+        }
+
+        val clients = mutableListOf<String>()
+        val source = ExtractorRepository(newPipe = {
+            io.github.stevenzektyramadhan.isle.model.StreamInfo("https://8.8.8.8/np", null)
+        }) { _, args ->
+            if ("-j" in args) {
+                val client = args.last().substringAfter("player_client=")
+                clients.add(client)
+                """{"url":"https://8.8.8.8/$client"}"""
+            } else "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+        }
+        val coordinator = PlaybackCoordinator(source, this, Output())
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("https://www.youtube.com/watch?v=a"))
+            coordinator.settled()
+            val track = coordinator.state.value.currentTrack!!
+            val gen = coordinator.generation
+            coordinator.playerError(gen, "1", "exo:http_403") { track }
+            coordinator.settled()
+            assertEquals(listOf("android,web"), clients)
+            coordinator.playerError(gen, "2", "exo:timeout") { null }
+            coordinator.settled()
+            assertEquals("Playback failed", coordinator.state.value.statusMessage)
+            assertEquals("exo:timeout", coordinator.state.value.statusDetail)
+        } finally { coordinator.release() }
+    }
 }

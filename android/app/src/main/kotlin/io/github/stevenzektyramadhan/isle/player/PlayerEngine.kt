@@ -21,10 +21,16 @@ import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ExtractorRepository
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
 import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
+import io.github.stevenzektyramadhan.isle.data.extractor.UnsafeSpotifyAddress
 import io.github.stevenzektyramadhan.isle.data.settings.DataStoreSettings
 import io.github.stevenzektyramadhan.isle.model.*
+import java.io.InterruptedIOException
+import java.net.ConnectException
 import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
 import okhttp3.OkHttpClient
@@ -115,8 +121,9 @@ class PlayerEngine internal constructor(private val context: Context) {
                 finishReadyTiming(Timing.Outcome.ERROR)
                 val status = generateSequence(error.cause) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+                val detail = safePlayerErrorDetail(error, status)
                 val mediaId = player.currentMediaItem?.mediaId
-                coordinator.playerError(mediaGeneration, mediaId) { recovery.retry(mediaGeneration, mediaId, status) }
+                coordinator.playerError(mediaGeneration, mediaId, detail) { recovery.retry(mediaGeneration, mediaId, status) }
             }
         })
         scope.launch { coordinator.availability(extractor.isAvailable()) }
@@ -166,7 +173,7 @@ class PlayerEngine internal constructor(private val context: Context) {
                     if (attempt == connectionGeneration) {
                         disconnect()
                         player.pause()
-                        coordinator.unavailable("Playback service disconnected")
+                        coordinator.unavailable("Playback service disconnected", "service:disconnected")
                     }
                 }
             }).buildAsync().also { controller = it }
@@ -197,7 +204,7 @@ class PlayerEngine internal constructor(private val context: Context) {
         } else if (foregroundStartBlocked && (player.playWhenReady || state.value.isPlaying)) {
             foregroundStartBlocked = false
             disconnect()
-            coordinator.unavailable("Background playback unavailable; open Isle and try again")
+            coordinator.unavailable("Background playback unavailable; open Isle and try again", "service:fgs_blocked")
         }
     }
 
@@ -235,7 +242,23 @@ class PlayerEngine internal constructor(private val context: Context) {
         }
         foregroundStartBlocked = false
         disconnect()
-        coordinator.unavailable("Background playback unavailable; open Isle and try again")
+        coordinator.unavailable("Background playback unavailable; open Isle and try again", "service:fgs_blocked")
+    }
+
+    private fun safePlayerErrorDetail(error: PlaybackException, status: Int?): String {
+        if (status != null) return "exo:http_$status"
+        val causes = generateSequence(error.cause) { it.cause }.toList()
+        return when {
+            causes.any { it is UnsafeSpotifyAddress } -> "exo:dns_private"
+            causes.any { it is UnknownHostException } -> "exo:dns_unknown"
+            causes.any { it is SocketTimeoutException || it is InterruptedIOException } -> "exo:timeout"
+            causes.any { it is ConnectException } -> "exo:connect"
+            causes.any { it is SSLException } -> "exo:ssl"
+            else -> {
+                val leaf = causes.lastOrNull()?.let { it::class.simpleName }
+                if (leaf != null) "exo:${error.errorCodeName}:$leaf" else "exo:${error.errorCodeName}"
+            }
+        }
     }
 
     fun release() { check(Looper.myLooper() == Looper.getMainLooper()); finishReadyTiming(Timing.Outcome.CANCELLED); coordinator.release(); scope.cancel(); disconnect(); player.release() }

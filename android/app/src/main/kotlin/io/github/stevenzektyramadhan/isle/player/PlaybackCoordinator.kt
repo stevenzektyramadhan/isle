@@ -3,6 +3,7 @@ package io.github.stevenzektyramadhan.isle.player
 import io.github.stevenzektyramadhan.isle.data.ExtractorRepository
 import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
+import io.github.stevenzektyramadhan.isle.data.StreamStrategy
 import io.github.stevenzektyramadhan.isle.data.settings.SettingsStore
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.domain.QueueManager
@@ -40,6 +41,7 @@ internal class PlaybackCoordinator(
     var generation = 0L
         private set
     private var installedGeneration = -1L
+    private var installedStrategy: StreamStrategy? = null
     private var retainedInstalledGeneration: Long? = null
     private var consumedErrorMediaId: String? = null
     private data class Activation(val track: TrackItem, val origin: QueueManager.Origin)
@@ -145,7 +147,12 @@ internal class PlaybackCoordinator(
                         launchActivation(interrupted.track, interrupted.origin, current)
                         return@launch
                     }
-                    publish(false, error.message); prepareNext()
+                    val detail = when (error) {
+                        ExtractorError.Failed -> "lookup:Failed"
+                        ExtractorError.PrivateNetwork -> "input:${io.github.stevenzektyramadhan.isle.domain.InputClassifier.lastPrivateDetail ?: "private"}"
+                        else -> null
+                    }
+                    publish(false, error.message, detail); prepareNext()
                     pendingEndGeneration?.let { endedGeneration ->
                         pendingEndGeneration = null
                         ended(endedGeneration)
@@ -218,15 +225,16 @@ internal class PlaybackCoordinator(
             }
             if (current != generation) return
             installedGeneration = current
+            installedStrategy = stream.strategy
             output.install(track, stream, current)
             output.play(playWhenReady)
             pendingActivation = null
             publish(false)
             prepareNext()
-        } catch (_: ExtractorError) {
-            if (current == generation) activationFailed(current)
-        } catch (_: java.util.concurrent.ExecutionException) {
-            if (current == generation) halt("Playback service unavailable")
+        } catch (error: ExtractorError) {
+            if (current == generation) activationFailed(current, error)
+        } catch (error: java.util.concurrent.ExecutionException) {
+            if (current == generation) halt("Playback service unavailable", safeServiceDetail(error))
         }
     }
 
@@ -243,39 +251,49 @@ internal class PlaybackCoordinator(
         }
     }
 
-    fun activationFailed(current: Long) {
+    fun activationFailed(current: Long, error: ExtractorError? = null, detail: String? = null) {
         if (!(current == generation && pendingActivation != null) && !acceptsInstalled(current)) return
         pendingActivation = null
         queue.activationFailed()
         when (val activeOrigin = origin) {
-            QueueManager.Origin.Manual -> halt("Playback failed")
+            QueueManager.Origin.Manual -> {
+                val message = when (error) {
+                    ExtractorError.MissingBinary -> error.message ?: "yt-dlp is unavailable"
+                    ExtractorError.Timeout -> error.message ?: "Request timed out"
+                    ExtractorError.PrivateNetwork -> error.message ?: "Private network addresses are not allowed"
+                    else -> "Playback failed"
+                }
+                halt(message, detail ?: extractor.lastStreamDiagnostic)
+            }
             is QueueManager.Origin.Automatic -> advance(activeOrigin)
         }
     }
 
-    fun playerError(current: Long, mediaId: String?, recoveryTrack: () -> TrackItem?) {
+    fun playerError(current: Long, mediaId: String?, detail: String? = null, recoveryTrack: () -> TrackItem?) {
         if (!acceptsInstalled(current) || mediaId == null || mediaId == consumedErrorMediaId) return
         consumedErrorMediaId = mediaId
         val track = recoveryTrack()
-        if (track == null) activationFailed(current) else retry(track, current)
+        if (track == null) activationFailed(current, detail = detail) else retry(track, current)
     }
 
     fun retry(track: TrackItem, current: Long) {
         if (!acceptsInstalled(current)) return
         val retryGeneration = generation
+        val fromNewPipe = installedStrategy == StreamStrategy.NEWPIPE
         job?.cancel()
         pendingActivation = Activation(track, origin)
         publish(true, "Retrying playback…")
         job = scope.launch {
             try {
-                val stream = extractor.resolveStream(track, finalOnly = true)
+                val stream = extractor.resolveStream(track, finalOnly = !fromNewPipe, skipNewPipe = fromNewPipe)
                 if (retryGeneration != generation) return@launch
                 installedGeneration = retryGeneration
+                installedStrategy = stream.strategy
                 output.install(track, stream, retryGeneration)
                 output.play(playWhenReady)
                 pendingActivation = null
                 publish(false)
-            } catch (_: ExtractorError) { if (retryGeneration == generation) activationFailed(retryGeneration) }
+            } catch (error: ExtractorError) { if (retryGeneration == generation) activationFailed(retryGeneration, error) }
         }
     }
 
@@ -283,7 +301,7 @@ internal class PlaybackCoordinator(
     fun playIntentChanged(ready: Boolean) { intentVersion++; playWhenReady = ready }
     fun availability(available: Boolean) { mutableState.update { it.copy(ytdlpAvailable = available, statusMessage = if (available) it.statusMessage else "yt-dlp is unavailable") } }
     fun noteStatus(message: String) { mutableState.update { if (!it.isLoading && it.statusMessage == null) it.copy(statusMessage = message) else it } }
-    fun unavailable(message: String) { invalidate(); halt(message) }
+    fun unavailable(message: String, detail: String? = null) { invalidate(); halt(message, detail) }
 
     private fun setPlaying(ready: Boolean) {
         intentVersion++
@@ -293,7 +311,9 @@ internal class PlaybackCoordinator(
             val current = generation
             job = scope.launch {
                 try { output.connect(); if (current == generation && playWhenReady) output.play(true) }
-                catch (_: java.util.concurrent.ExecutionException) { if (current == generation) unavailable("Playback service unavailable") }
+                catch (error: java.util.concurrent.ExecutionException) {
+                    if (current == generation) unavailable("Playback service unavailable", safeServiceDetail(error))
+                }
             }
         }
     }
@@ -324,9 +344,14 @@ internal class PlaybackCoordinator(
     private fun invalidatePreparation() { prefetch?.cancel(); prefetch = null; preparedRadio = null; preparation.invalidate() }
     private fun acceptsInstalled(current: Long) = current >= 0 && current == installedGeneration && (current == generation || current == retainedInstalledGeneration)
     private fun invalidate(): Long { generation++; retainedInstalledGeneration = null; pendingActivation = null; pendingInputGeneration = null; pendingEndGeneration = null; job?.cancel(); invalidatePreparation(); return generation }
-    private fun halt(message: String?) { installedGeneration = -1L; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, durationSecs = null) }; publish(false, message) }
-    private fun publish(loading: Boolean, message: String? = null) {
-        mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message) }
+    private fun safeServiceDetail(error: Throwable): String {
+        val causeName = error.cause?.let { it::class.simpleName } ?: error::class.simpleName ?: "err"
+        return "service:$causeName"
+    }
+
+    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, durationSecs = null) }; publish(false, message, detail) }
+    private fun publish(loading: Boolean, message: String? = null, detail: String? = null) {
+        mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message, statusDetail = detail) }
     }
     fun release() { invalidate(); preferences?.close() }
 }

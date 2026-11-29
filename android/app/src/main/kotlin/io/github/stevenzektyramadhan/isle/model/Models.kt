@@ -48,6 +48,7 @@ data class PlayerState(
     val elapsedSecs: Long = 0,
     val durationSecs: Long? = null,
     val preferencesError: String? = null,
+    val statusDetail: String? = null,
 ) {
     val status: PlayerStatus? get() = statusMessage?.let(::classifyPlayerStatus)
 }

@@ -50,6 +50,15 @@ class CoreTest {
         assertThrows(ExtractorError.Failed::class.java) { InputClassifier.validateStreamUrl("ftp://example.test/audio", public) }
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.validateStreamUrl("http://localhost/audio", public) }
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.validateStreamUrl("https://example.test/audio", mixed) }
+        assertEquals("example.test:site_local(10.0):1/2", InputClassifier.lastPrivateDetail)
         assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.validateStreamUrl("https://example.test/audio") { emptyList() } }
+        assertEquals("example.test:unresolved:0/0", InputClassifier.lastPrivateDetail)
+
+        val mixedUla = { _: String -> listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("fd00:aa::1")) }
+        val ulaOnly = { _: String -> listOf(InetAddress.getByName("fd00:aa::1")) }
+        assertTrue(InputClassifier.classify("https://youtu.be/x", mixedUla) is InputKind.DirectUrl)
+        InputClassifier.validateStreamUrl("https://example.test/audio", mixedUla)
+        assertThrows(ExtractorError.PrivateNetwork::class.java) { InputClassifier.classify("https://youtu.be/x", ulaOnly) }
+        assertEquals("youtu.be:ula_v6(fd00:00aa):1/1", InputClassifier.lastPrivateDetail)
     }
 }

@@ -113,7 +113,7 @@ fun HomeScreen(
 
     val contentKey = when {
         state.isLoading -> "loading"
-        activeStatus != null -> "status:${activeStatus.code}:${activeStatus.message}"
+        activeStatus != null -> "status:${activeStatus.code}:${activeStatus.message}:${state.statusDetail.orEmpty()}"
         state.player.currentTrack != null -> "session"
         else -> "idle"
     }
@@ -299,7 +299,7 @@ fun HomeScreen(
                                 title = status.title(context),
                                 message = status.message(context),
                                 error = status.severity == StatusSeverity.Error,
-                                detail = status.detail,
+                                detail = status.detail ?: state.statusDetail,
                                 actions = {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         if (StatusAction.Retry in status.actions && state.input.isNotBlank()) {
@@ -352,6 +352,7 @@ data class HomeUiState(
     val status: PlayerStatus? = null,
     val statusDismissed: Boolean = false,
     val player: PlayerState = PlayerState(),
+    val statusDetail: String? = null,
 )
 
 @Composable

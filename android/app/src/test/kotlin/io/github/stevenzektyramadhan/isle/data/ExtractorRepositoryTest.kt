@@ -234,4 +234,34 @@ class ExtractorRepositoryTest {
         assertEquals(1, ytDlpCalls)
         assertEquals("Fallback Title", resolved.single().title)
     }
+
+    @Test fun skipNewPipeTriesAndroidWebBeforeVisionosAndRecordsSafeDiagnostics() = runBlocking {
+        val clients = mutableListOf<String>()
+        val repository = ExtractorRepository(newPipe = { throw IllegalStateException("https://secret.example/token") }) { _, args ->
+            val client = args.last().substringAfter("player_client=")
+            clients.add(client)
+            throw ExtractorError.Timeout
+        }
+        try {
+            repository.resolveStream(anchor)
+            fail("expected timeout")
+        } catch (_: ExtractorError.Timeout) { }
+        assertEquals(listOf("android,web", "visionos,default"), clients)
+        val diag = repository.lastStreamDiagnostic.orEmpty()
+        assertTrue(diag.contains("newpipe=IllegalStateException"))
+        assertTrue(diag.contains("android=Timeout"))
+        assertTrue(diag.contains("visionos=Timeout"))
+        assertFalse(diag.contains("secret.example"))
+
+        clients.clear()
+        val recovering = ExtractorRepository(newPipe = { StreamInfo("https://8.8.8.8/newpipe", null) }) { _, args ->
+            val client = args.last().substringAfter("player_client=")
+            clients.add(client)
+            """{"url":"https://8.8.8.8/$client"}"""
+        }
+        val retried = recovering.resolveStream(anchor, finalOnly = false, skipNewPipe = true)
+        assertEquals(StreamStrategy.ANDROID_WEB, retried.strategy)
+        assertEquals(listOf("android,web"), clients)
+        assertNull(recovering.lastStreamDiagnostic)
+    }
 }

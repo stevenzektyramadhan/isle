@@ -40,14 +40,24 @@ class ExtractorRepository private constructor(
     private val newPipe: suspend (String) -> StreamInfo? = NewPipeResolver::resolve,
     private val newPipeTrack: suspend (String) -> TrackItem? = NewPipeResolver::resolveTrack,
 ) {
-    private constructor(context: Context, scope: CoroutineScope, available: BooleanArray) : this(scope.async(Dispatchers.IO) {
+    private constructor(context: Context, scope: CoroutineScope, available: BooleanArray) : this(scope.async<Unit>(Dispatchers.IO) {
         try {
             YtDlpExecutionGate.withUpdate { YoutubeDL.init(context.applicationContext) }
             available[0] = true
-            if (!YtDlpUpdater(context).check()) scope.launch { (context.applicationContext as IsleApp).playerEngine.noteStatus("yt-dlp update failed") }
             YtDlpExecutionGate.enableManualUpdates()
+            scope.launch(Dispatchers.IO) {
+                if (!YtDlpUpdater(context).check()) {
+                    scope.launch(Dispatchers.Main.immediate) {
+                        (context.applicationContext as IsleApp).playerEngine.noteStatus("yt-dlp update failed")
+                    }
+                }
+            }
         } catch (error: CancellationException) { throw error } catch (_: Exception) { }
     }, { available[0] }, null, Timing.android)
+
+    @Volatile
+    var lastStreamDiagnostic: String? = null
+        private set
 
     constructor(context: Context, scope: CoroutineScope) : this(context, scope, booleanArrayOf(false))
 
@@ -116,9 +126,20 @@ class ExtractorRepository private constructor(
         }.take(50).toList().ifEmpty { throw ExtractorError.NoResults }
     }
 
-    suspend fun resolveStream(track: TrackItem, finalOnly: Boolean = false): ResolvedStream {
-        withContext(Dispatchers.IO) { InputClassifier.classify(track.originalUrl) }
-        if (!finalOnly && isYouTubeUrl(track.originalUrl)) {
+    suspend fun resolveStream(track: TrackItem, finalOnly: Boolean = false, skipNewPipe: Boolean = false): ResolvedStream {
+        lastStreamDiagnostic = null
+        val diagnostics = mutableListOf<String>()
+        try {
+            withContext(Dispatchers.IO) { InputClassifier.classify(track.originalUrl) }
+        } catch (error: ExtractorError) {
+            lastStreamDiagnostic = if (error is ExtractorError.PrivateNetwork) {
+                "track:${InputClassifier.lastPrivateDetail ?: "private"}"
+            } else {
+                "track:${error::class.simpleName ?: "err"}"
+            }
+            throw error
+        }
+        if (!finalOnly && !skipNewPipe && isYouTubeUrl(track.originalUrl)) {
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
             try {
@@ -127,13 +148,16 @@ class ExtractorRepository private constructor(
                     outcome = Timing.Outcome.UNUSABLE_STREAM
                     withContext(Dispatchers.IO) { InputClassifier.validateStreamUrl(stream.url) }
                     outcome = Timing.Outcome.SUCCESS
+                    lastStreamDiagnostic = null
                     return ResolvedStream(stream, StreamStrategy.NEWPIPE)
                 }
                 outcome = Timing.Outcome.NO_RESULTS
+                diagnostics.add("newpipe=empty")
             } catch (error: CancellationException) { outcome = Timing.Outcome.CANCELLED; throw error }
-            catch (_: Exception) {
+            catch (error: Exception) {
                 if (!currentCoroutineContext().isActive) outcome = Timing.Outcome.CANCELLED
                 currentCoroutineContext().ensureActive()
+                diagnostics.add("newpipe=${error::class.simpleName ?: "err"}")
             }
             finally { timing.record(Timing.Stage.STREAM_NEWPIPE, outcome, started) }
         }
@@ -147,6 +171,7 @@ class ExtractorRepository private constructor(
                 StreamStrategy.ANDROID_WEB -> Timing.Stage.STREAM_PRIMARY
                 StreamStrategy.VISIONOS_DEFAULT -> Timing.Stage.STREAM_FINAL
             }
+            val label = if (strategy == StreamStrategy.ANDROID_WEB) "android" else "visionos"
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
             try {
@@ -154,13 +179,19 @@ class ExtractorRepository private constructor(
                 if (stream != null && (strategy == StreamStrategy.ANDROID_WEB || !stream.url.contains("c=TVHTML5"))) {
                     withContext(Dispatchers.IO) { InputClassifier.validateStreamUrl(stream.url) }
                     outcome = Timing.Outcome.SUCCESS
+                    lastStreamDiagnostic = null
                     return ResolvedStream(stream, strategy)
                 }
                 outcome = if (stream == null) Timing.Outcome.NO_RESULTS else Timing.Outcome.UNUSABLE_STREAM
+                diagnostics.add("$label=${if (stream == null) "empty" else "tvhtml5"}")
             } catch (error: CancellationException) { outcome = Timing.Outcome.CANCELLED; throw error }
-            catch (error: ExtractorError) { lastError = error }
+            catch (error: ExtractorError) {
+                lastError = error
+                diagnostics.add("$label=${error::class.simpleName ?: "err"}")
+            }
             finally { timing.record(stage, outcome, started) }
         }
+        lastStreamDiagnostic = diagnostics.joinToString(";").takeIf { it.isNotEmpty() }
         throw lastError ?: ExtractorError.NoResults
     }
 

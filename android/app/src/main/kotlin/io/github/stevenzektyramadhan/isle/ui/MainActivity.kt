@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
             var queueOpen by rememberSaveable { mutableStateOf(false) }
             var submitCount by rememberSaveable { mutableIntStateOf(0) }
             var dismissedStatusKey by rememberSaveable { mutableStateOf("") }
-            val statusKey = "${playerState.statusMessage.orEmpty()}#$submitCount"
+            val statusKey = "${playerState.statusMessage.orEmpty()}|${playerState.statusDetail.orEmpty()}#$submitCount"
 
             LaunchedEffect(playerState.currentTrack) {
                 if (playerState.currentTrack == null) {
@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                             input = input,
                             isLoading = playerState.isLoading,
                             statusMessage = playerState.statusMessage,
+                            statusDetail = playerState.statusDetail,
                             status = playerState.status,
                             statusDismissed = dismissedStatusKey == statusKey,
                             player = playerState,
