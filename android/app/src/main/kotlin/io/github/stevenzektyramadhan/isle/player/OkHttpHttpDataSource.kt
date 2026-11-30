@@ -8,8 +8,10 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
+import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
 import java.io.IOException
 import java.io.InputStream
+import java.net.Proxy
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,10 +25,12 @@ import okhttp3.Response
  */
 @UnstableApi
 internal class OkHttpHttpDataSource private constructor(
-    private val client: OkHttpClient,
+    client: OkHttpClient,
     private val userAgent: String?,
     private val defaultRequestProperties: HttpDataSource.RequestProperties?,
 ) : BaseDataSource(true), HttpDataSource {
+    private val dns = SpotifyDns()
+    private val client = client.newBuilder().dns(dns).proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
 
     class Factory(
         private val client: OkHttpClient,
@@ -98,7 +102,25 @@ internal class OkHttpHttpDataSource private constructor(
         builder.method(dataSpec.httpMethodString, body)
 
         val executed = try {
-            client.newCall(builder.build()).execute()
+            var request = builder.build()
+            var redirects = 0
+            var result: Response
+            while (true) {
+                val host = request.url.host.lowercase().trimEnd('.')
+                if (request.url.username.isNotEmpty() || request.url.password.isNotEmpty()) throw IOException("URL credentials not allowed")
+                if (host.contains(':') || host.all { it.isDigit() || it == '.' }) dns.lookup(host)
+                result = client.newCall(request).execute()
+                if (result.code !in listOf(301, 302, 303, 307, 308)) break
+                val next = result.header("Location")?.let(request.url::resolve)
+                result.close()
+                if (++redirects > 10 || next == null || (request.url.isHttps && !next.isHttps)) throw IOException("Invalid redirect")
+                val nextBuilder = request.newBuilder().url(next)
+                if (request.url.host != next.host || request.url.port != next.port || request.url.scheme != next.scheme) {
+                    nextBuilder.removeHeader("Authorization").removeHeader("Cookie")
+                }
+                request = nextBuilder.build()
+            }
+            result
         } catch (error: IOException) {
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 error,
@@ -118,12 +140,41 @@ internal class OkHttpHttpDataSource private constructor(
         }
 
         val contentLength = executed.body.contentLength()
+        val skip = if (executed.code == 200) dataSpec.position else 0L
+        var partialLength: Long? = null
+        if (executed.code == 206) {
+            val match = executed.header("Content-Range")?.let { RANGE.matchEntire(it) }
+            val start = match?.groupValues?.get(1)?.toLongOrNull()
+            val end = match?.groupValues?.get(2)?.toLongOrNull()
+            val total = match?.groupValues?.get(3)?.toLongOrNull()
+            if (start != dataSpec.position || end == null || total == null || end < start || end >= total ||
+                (dataSpec.length != C.LENGTH_UNSET.toLong() && end - start >= dataSpec.length) ||
+                (contentLength >= 0 && contentLength != end - start + 1)) {
+                closeConnection()
+                throw HttpDataSource.HttpDataSourceException("Invalid Content-Range", dataSpec, PlaybackException.ERROR_CODE_IO_UNSPECIFIED, HttpDataSource.HttpDataSourceException.TYPE_OPEN)
+            }
+            partialLength = end - start + 1
+        }
         bytesRemaining = when {
+            partialLength != null -> partialLength
+            dataSpec.length != C.LENGTH_UNSET.toLong() && contentLength >= 0L -> minOf(dataSpec.length, (contentLength - skip).coerceAtLeast(0))
             dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-            contentLength >= 0L -> contentLength
+            contentLength >= 0L -> (contentLength - skip).coerceAtLeast(0)
             else -> C.LENGTH_UNSET.toLong()
         }
         stream = executed.body.byteStream()
+        try {
+            var remaining = skip
+            val buffer = ByteArray(8192)
+            while (remaining > 0) {
+                val count = stream!!.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                if (count == -1) throw IOException("Position beyond end of response")
+                remaining -= count
+            }
+        } catch (error: IOException) {
+            closeConnection()
+            throw HttpDataSource.HttpDataSourceException.createForIOException(error, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN)
+        }
         opened = true
         transferStarted(dataSpec)
         return bytesRemaining
@@ -169,5 +220,9 @@ internal class OkHttpHttpDataSource private constructor(
         stream = null
         response?.close()
         response = null
+    }
+
+    companion object {
+        private val RANGE = Regex("bytes (\\d+)-(\\d+)/(\\d+)", RegexOption.IGNORE_CASE)
     }
 }
