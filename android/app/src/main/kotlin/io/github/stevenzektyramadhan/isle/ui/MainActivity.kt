@@ -1,6 +1,7 @@
 package io.github.stevenzektyramadhan.isle.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,10 +38,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.stevenzektyramadhan.isle.IsleApp
+import io.github.stevenzektyramadhan.isle.domain.SharedInput
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.player.PlayerEngine
 
 class MainActivity : ComponentActivity() {
+    private val incomingSharedInput: MutableState<Pair<Int, String>?> = mutableStateOf(null)
+    private var sharedInputId = 0
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
     private val playerViewModel: PlayerViewModel by viewModels {
         PlayerViewModel.Factory((application as IsleApp).playerEngine)
@@ -50,6 +55,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SharedInput.coldStart(intent.action, intent.type, intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(), savedInstanceState != null)?.let {
+            incomingSharedInput.value = ++sharedInputId to it
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -73,6 +81,16 @@ class MainActivity : ComponentActivity() {
             var submitCount by rememberSaveable { mutableIntStateOf(0) }
             var dismissedStatusKey by rememberSaveable { mutableStateOf("") }
             val statusKey = "${playerState.statusMessage.orEmpty()}|${playerState.statusDetail.orEmpty()}#$submitCount"
+
+            LaunchedEffect(incomingSharedInput.value) {
+                incomingSharedInput.value?.let { (id, shared) ->
+                    input = shared
+                    submitCount++
+                    dismissedStatusKey = ""
+                    playerViewModel.submit(shared)
+                    if (incomingSharedInput.value?.first == id) incomingSharedInput.value = null
+                }
+            }
 
             LaunchedEffect(playerState.currentTrack) {
                 if (playerState.currentTrack == null) {
@@ -123,6 +141,13 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { settingsOpen = true },
                         updateNotice = { AppUpdateNotice(appUpdate, this@MainActivity, Modifier.fillMaxWidth()) },
                         onDismissStatus = { dismissedStatusKey = statusKey },
+                        onCommand = playerViewModel::dispatch,
+                        onPlayTrack = { track ->
+                            input = track.originalUrl
+                            submitCount++
+                            dismissedStatusKey = ""
+                            playerViewModel.submit(track.originalUrl)
+                        },
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
@@ -165,6 +190,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        sharedInput(intent)?.let { incomingSharedInput.value = ++sharedInputId to it }
+    }
+
+    private fun sharedInput(intent: Intent?): String? {
+        return SharedInput.warmDelivery(intent?.action, intent?.type, intent?.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
     }
 
     override fun onStart() {

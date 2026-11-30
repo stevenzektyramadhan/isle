@@ -5,12 +5,194 @@ import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.model.*
+import io.github.stevenzektyramadhan.isle.data.settings.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    private open class LibraryStore(var saved: PlayerSettings) : SettingsStore {
+        override suspend fun read() = saved
+        override suspend fun setVolume(volume: Float) { saved = saved.copy(volume = volume) }
+        override suspend fun setAutoplay(enabled: Boolean) { saved = saved.copy(autoplayEnabled = enabled) }
+        override suspend fun setSession(session: SavedSession?) { saved = saved.copy(session = session) }
+        override suspend fun setFavorites(tracks: List<TrackItem>) { saved = saved.copy(favorites = tracks) }
+        override suspend fun setListeningHistory(tracks: List<TrackItem>) { saved = saved.copy(listeningHistory = tracks) }
+    }
+
+    @Test fun earlyFavoriteToggleMergesWithSavedLibrary() = runBlocking {
+        val saved = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
+        val added = saved.copy(id = "b", originalUrl = "https://youtube.com/watch?v=b")
+        val gate = CompletableDeferred<Unit>()
+        val store = object : LibraryStore(PlayerSettings(favorites = listOf(saved))) {
+            override suspend fun read(): PlayerSettings { gate.await(); return savedSnapshot }
+            val savedSnapshot = PlayerSettings(favorites = listOf(saved))
+        }
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository(), this, Output(), settings = store, timing = Timing({ 0L }, {}))
+        try {
+            coordinator.dispatch(PlayerCommand.ToggleFavorite(added))
+            gate.complete(Unit)
+            yield(); yield()
+            assertEquals(listOf(saved, added), coordinator.state.value.favorites)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun earlyNoOpCommandsPreserveSavedSessionAndHistory() = runBlocking {
+        val item = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
+        val snapshot = PlayerSettings(autoplayEnabled = false, session = SavedSession(item, emptyList(), 7), listeningHistory = listOf(item))
+        val gate = CompletableDeferred<Unit>()
+        val store = object : LibraryStore(snapshot) {
+            override suspend fun read(): PlayerSettings { gate.await(); return snapshot }
+        }
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository(), this, Output(), settings = store)
+        try {
+            coordinator.dispatch(PlayerCommand.Previous)
+            coordinator.dispatch(PlayerCommand.SeekTo(3))
+            gate.complete(Unit)
+            yield(); yield()
+            assertEquals(item, coordinator.state.value.currentTrack)
+            assertEquals(7L, coordinator.state.value.elapsedSecs)
+            assertEquals(listOf(item), coordinator.state.value.listeningHistory)
+            assertEquals(snapshot.session, store.saved.session)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun earlyPlaybackAddsToSavedListeningHistory() = runBlocking {
+        val item = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
+        val previous = item.copy(id = "prev", title = "Previous", originalUrl = "https://youtube.com/watch?v=prev")
+        val snapshot = PlayerSettings(session = SavedSession(item, emptyList(), 3), listeningHistory = listOf(item, previous))
+        val gate = CompletableDeferred<Unit>()
+        val store = object : LibraryStore(snapshot) {
+            override suspend fun read(): PlayerSettings { gate.await(); return snapshot }
+        }
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository(), this, Output(), settings = store, timing = Timing({ 0L }, {}))
+        try {
+            coordinator.dispatch(PlayerCommand.Play)
+            gate.complete(Unit)
+            yield(); coordinator.settled()
+            coordinator.playingChanged(true)
+            yield()
+            assertEquals(listOf(item, previous), store.saved.listeningHistory)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun interruptedRestoredActivationRetriesAtSavedPosition() = runBlocking {
+        val item = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
+        val started = CompletableDeferred<Unit>()
+        var calls = 0
+        val output = Output()
+        val store = LibraryStore(PlayerSettings(session = SavedSession(item, emptyList(), 7)))
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository {
+            if (++calls == 1) { started.complete(Unit); awaitCancellation() }
+        }, this, output, settings = store)
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.Play)
+            started.await()
+            coordinator.dispatch(PlayerCommand.SubmitInput("bad"))
+            coordinator.settled()
+            coordinator.ready(coordinator.generation)
+            assertEquals(listOf(7L), output.seeks)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun endTimerCancelsPendingSearchEvenIfLookupIgnoresCancellation() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<String>()
+        val source = ExtractorRepository { target, args ->
+            when {
+                target == "ytsearch3:pending" -> withContext(NonCancellable) { started.complete(Unit); gate.await() }
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song")); coordinator.settled()
+            val old = coordinator.generation
+            coordinator.dispatch(PlayerCommand.SetSleepTimer(SleepTimerPreset.END_OF_TRACK))
+            coordinator.dispatch(PlayerCommand.SubmitInput("pending")); started.await()
+            coordinator.ended(old)
+            gate.complete(track("b", "Beta")); yield(); yield()
+            assertEquals(listOf("a"), output.installed)
+            assertEquals("a", coordinator.state.value.currentTrack?.id)
+            assertFalse(output.playing)
+            assertFalse(coordinator.state.value.isLoading)
+        } finally { gate.complete(""); coordinator.release() }
+    }
+
+    @Test fun clearQueueCancelsPendingAutoplayLookup() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<String>()
+        val source = ExtractorRepository { _, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> withContext(NonCancellable) { started.complete(Unit); gate.await() }
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song")); coordinator.settled()
+            coordinator.ended(coordinator.generation); started.await()
+            coordinator.dispatch(PlayerCommand.ClearQueue)
+            gate.complete(track("b", "Beta")); yield(); yield()
+            assertEquals(listOf("a"), output.installed)
+            assertTrue(coordinator.state.value.queue.isEmpty())
+            assertFalse(coordinator.state.value.isLoading)
+        } finally { gate.complete(""); coordinator.release() }
+    }
+
+    @Test fun restoreIsPausedAndSeeksOnReadyAndLibraryPersists() = runBlocking {
+        val first = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
+        val second = first.copy(id = "b", originalUrl = "https://youtube.com/watch?v=b")
+        val store = LibraryStore(PlayerSettings(session = SavedSession(first, listOf(second), 7)))
+        val output = Output()
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository(), this, output, settings = store)
+        try {
+            yield()
+            assertEquals(first, coordinator.state.value.currentTrack)
+            assertEquals(listOf(second), coordinator.state.value.queue)
+            assertFalse(output.playing)
+            assertTrue(output.installed.isEmpty())
+            coordinator.dispatch(PlayerCommand.Play)
+            coordinator.settled()
+            assertTrue(output.seeks.isEmpty())
+            coordinator.ready(coordinator.generation)
+            assertEquals(listOf(7L), output.seeks)
+            coordinator.playingChanged(true)
+            coordinator.playingChanged(true)
+            coordinator.dispatch(PlayerCommand.ToggleFavorite(first))
+            yield()
+            assertEquals(listOf(first), store.saved.listeningHistory)
+            assertEquals(listOf(first), store.saved.favorites)
+            assertEquals(first.originalUrl, store.saved.session?.current?.originalUrl)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun queueEditsAndEndTimerPauseWithoutAdvancing() = runBlocking {
+        val output = Output()
+        val coordinator = PlaybackCoordinator(repository(), this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("https://www.youtube.com/playlist?list=test"))
+            coordinator.settled()
+            coordinator.dispatch(PlayerCommand.MoveQueueItem(2, 0))
+            coordinator.dispatch(PlayerCommand.RemoveQueueItem(1))
+            assertEquals(listOf("d", "c", "e"), coordinator.state.value.queue.map { it.id })
+            coordinator.dispatch(PlayerCommand.SetSleepTimer(SleepTimerPreset.END_OF_TRACK))
+            coordinator.ended(coordinator.generation)
+            assertFalse(output.playing)
+            assertEquals("a", coordinator.state.value.currentTrack?.id)
+            assertNull(coordinator.state.value.sleepTimer)
+            coordinator.dispatch(PlayerCommand.SetSleepTimer(SleepTimerPreset.MINUTES_15))
+            assertNotNull(coordinator.state.value.sleepTimerDeadlineMillis)
+            coordinator.dispatch(PlayerCommand.CancelSleepTimer)
+            assertNull(coordinator.state.value.sleepTimerDeadlineMillis)
+        } finally { coordinator.release() }
+    }
     private fun track(id: String, title: String) = """{"id":"$id","title":"$title","uploader":"Artist","url":"https://www.youtube.com/watch?v=$id","webpage_url":"https://www.youtube.com/watch?v=$id","duration":10}"""
     private fun tracks(vararg entries: Pair<String, String>) = entries.joinToString("\n") { (id, title) -> track(id, title) }
     private fun PlaybackCoordinator(extractor: ExtractorRepository, scope: CoroutineScope, output: PlaybackOutput, nowMillis: () -> Long = { System.nanoTime() / 1_000_000 }) =
@@ -732,6 +914,47 @@ class PlaybackCoordinatorTest {
             coordinator.settled()
             assertEquals("Playback failed", coordinator.state.value.statusMessage)
             assertEquals("exo:timeout", coordinator.state.value.statusDetail)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun favoritesPlayAsPlaylistThenAutoplayAfterExhausted() = runBlocking {
+        val a = TrackItem("a", "Alpha", "Artist", "https://youtube.com/watch?v=a", 10)
+        val b = TrackItem("b", "Beta", "Artist", "https://youtube.com/watch?v=b", 10)
+        val c = TrackItem("c", "Gamma", "Artist", "https://youtube.com/watch?v=c", 10)
+        val radioCalls = mutableListOf<String>()
+        val metadataCalls = mutableListOf<String>()
+        val source = ExtractorRepository { target, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> { radioCalls.add(target); track("r", "Related") }
+                else -> { metadataCalls.add(target); track("m", "Meta") }
+            }
+        }
+        val store = LibraryStore(PlayerSettings(favorites = listOf(a, b, c)))
+        val output = Output()
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(source, this, output, settings = store, timing = Timing({ 0L }, {}))
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.PlayFavorites(1))
+            coordinator.settled()
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+            assertEquals(listOf("c"), coordinator.state.value.queue.map { it.id })
+            assertTrue(metadataCalls.isEmpty())
+            assertTrue(radioCalls.isEmpty())
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("c", coordinator.state.value.currentTrack?.id)
+            assertTrue(coordinator.state.value.queue.isEmpty())
+            assertTrue(radioCalls.isEmpty())
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("r", coordinator.state.value.currentTrack?.id)
+            assertEquals(1, radioCalls.size)
+
+            coordinator.dispatch(PlayerCommand.PlayFavorites(99))
+            assertEquals("r", coordinator.state.value.currentTrack?.id)
         } finally { coordinator.release() }
     }
 }

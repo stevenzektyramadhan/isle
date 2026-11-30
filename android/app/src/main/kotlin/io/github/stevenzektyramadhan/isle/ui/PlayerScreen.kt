@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -36,10 +37,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
@@ -63,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
+import io.github.stevenzektyramadhan.isle.model.SleepTimerPreset
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 
 @Composable
@@ -74,6 +81,7 @@ fun PlayerScreen(
     modifier: Modifier = Modifier,
 ) {
     val track = state.currentTrack ?: return
+    val favorite = state.favorites.any { it.originalUrl == track.originalUrl }
     val configuration = LocalConfiguration.current
     val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val needsCompactScroll = landscape || configuration.screenHeightDp < 580 || configuration.fontScale >= 1.5f
@@ -84,6 +92,7 @@ fun PlayerScreen(
     val seekProgress = dragValue ?: if (duration != null) (state.elapsedSecs.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
     var volumeExpanded by rememberSaveable { mutableStateOf(false) }
+    var timerSheetOpen by rememberSaveable { mutableStateOf(false) }
 
     // Swipe down to collapse
     val density = LocalDensity.current
@@ -139,7 +148,7 @@ fun PlayerScreen(
                         modifier = Modifier
                             .size(164.dp),
                     )
-                    PlayerTrackInfo(track)
+                    PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
                     PlayerSeekRow(
                         seekProgress = seekProgress,
                         duration = duration,
@@ -170,7 +179,10 @@ fun PlayerScreen(
                             onCheckedChange = { onCommand(PlayerCommand.ToggleAutoplay) },
                         )
                     }
-                    PlayerQueueTrigger(state.queue.size, onOpenQueue, modifier = Modifier.fillMaxWidth())
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        PlayerTimerTrigger(state.sleepTimer, onClick = { timerSheetOpen = true }, modifier = Modifier.weight(1f))
+                        PlayerQueueTrigger(state.queue.size, onOpenQueue, modifier = Modifier.weight(1f))
+                    }
                 }
             }
         } else {
@@ -211,7 +223,7 @@ fun PlayerScreen(
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        PlayerTrackInfo(track)
+                        PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
 
                         PlayerSeekRow(
                             seekProgress = seekProgress,
@@ -239,11 +251,111 @@ fun PlayerScreen(
                                 state = state,
                                 volumeExpanded = volumeExpanded,
                                 onToggleVolume = { volumeExpanded = !volumeExpanded },
+                                onOpenTimer = { timerSheetOpen = true },
                                 onToggleAutoplay = { onCommand(PlayerCommand.ToggleAutoplay) },
-                                onOpenQueue = onOpenQueue,
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (timerSheetOpen) {
+        SleepTimerSheet(
+            activePreset = state.sleepTimer,
+            onSelect = { preset ->
+                onCommand(PlayerCommand.SetSleepTimer(preset))
+                timerSheetOpen = false
+            },
+            onCancelTimer = {
+                onCommand(PlayerCommand.CancelSleepTimer)
+                timerSheetOpen = false
+            },
+            onClose = { timerSheetOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun sleepTimerLabel(preset: SleepTimerPreset): String = stringResource(
+    when (preset) {
+        SleepTimerPreset.MINUTES_15 -> R.string.sleep_timer_15
+        SleepTimerPreset.MINUTES_30 -> R.string.sleep_timer_30
+        SleepTimerPreset.MINUTES_45 -> R.string.sleep_timer_45
+        SleepTimerPreset.MINUTES_60 -> R.string.sleep_timer_60
+        SleepTimerPreset.END_OF_TRACK -> R.string.sleep_timer_end_track
+    },
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SleepTimerSheet(
+    activePreset: SleepTimerPreset?,
+    onSelect: (SleepTimerPreset) -> Unit,
+    onCancelTimer: () -> Unit,
+    onClose: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        scrimColor = Color.Black.copy(alpha = 0.6f),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.sleep_timer_title), style = MaterialTheme.typography.headlineSmall)
+                IsleIconButton(onClick = onClose) {
+                    Icon(
+                        painterResource(R.drawable.ic_close),
+                        contentDescription = stringResource(R.string.close),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            SleepTimerPreset.entries.forEach { preset ->
+                val selected = activePreset == preset
+                Surface(
+                    onClick = { onSelect(preset) },
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = sleepTimerLabel(preset),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (selected) {
+                            Icon(
+                                painterResource(R.drawable.ic_timer),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (activePreset != null) {
+                HorizontalDivider(Modifier.padding(top = 4.dp), color = IsleColors.divider)
+                TextButton(
+                    onClick = onCancelTimer,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Text(stringResource(R.string.sleep_timer_cancel), color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -311,22 +423,36 @@ private fun PlayerHeader(
 }
 
 @Composable
-private fun PlayerTrackInfo(track: TrackItem) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            text = track.title,
-            style = MaterialTheme.typography.headlineMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onBackground,
-        )
-        track.artist?.takeIf(String::isNotBlank)?.let {
+private fun PlayerTrackInfo(track: TrackItem, favorite: Boolean, onToggleFavorite: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = it,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                text = track.title,
+                style = MaterialTheme.typography.headlineMedium,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            track.artist?.takeIf(String::isNotBlank)?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        IsleIconButton(onClick = onToggleFavorite, modifier = Modifier.size(48.dp)) {
+            Icon(
+                painter = painterResource(if (favorite) R.drawable.ic_favorite else R.drawable.ic_favorite_border),
+                contentDescription = stringResource(if (favorite) R.string.favorite_remove else R.string.favorite_add),
+                tint = if (favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp),
             )
         }
     }
@@ -461,8 +587,8 @@ private fun PlayerUtilityRow(
     state: PlayerState,
     volumeExpanded: Boolean,
     onToggleVolume: () -> Unit,
+    onOpenTimer: () -> Unit,
     onToggleAutoplay: () -> Unit,
-    onOpenQueue: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
     val volumePercent = "${(state.volume.coerceIn(0f, 1f) * 100).toInt()}%"
@@ -498,6 +624,8 @@ private fun PlayerUtilityRow(
             }
         }
 
+        PlayerTimerTrigger(state.sleepTimer, onClick = onOpenTimer)
+
         Surface(
             shape = CircleShape,
             color = if (state.autoplayEnabled) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
@@ -531,8 +659,36 @@ private fun PlayerUtilityRow(
                 )
             }
         }
+    }
+}
 
-        PlayerQueueTrigger(state.queue.size, onOpenQueue)
+@Composable
+private fun PlayerTimerTrigger(activePreset: SleepTimerPreset?, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val active = activePreset != null
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        modifier = modifier.defaultMinSize(minHeight = 48.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_timer),
+                contentDescription = stringResource(R.string.sleep_timer_title),
+                tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = activePreset?.let { sleepTimerLabel(it) } ?: stringResource(R.string.sleep_timer_chip),
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
     }
 }
 

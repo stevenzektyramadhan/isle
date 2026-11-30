@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -29,13 +30,15 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -68,6 +71,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -75,6 +79,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.model.PlayerState
+import io.github.stevenzektyramadhan.isle.model.PlayerCommand
+import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.PlayerStatus
 import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
 import kotlinx.coroutines.launch
@@ -92,6 +98,8 @@ fun HomeScreen(
     onOpenQueue: () -> Unit,
     updateNotice: @Composable () -> Unit,
     onDismissStatus: () -> Unit,
+    onCommand: (PlayerCommand) -> Unit = {},
+    onPlayTrack: (TrackItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -101,6 +109,7 @@ fun HomeScreen(
     val pasteDescription = stringResource(R.string.home_paste)
     val searchDescription = stringResource(R.string.search)
     var focused by rememberSaveable { mutableStateOf(false) }
+    var selectedSection by rememberSaveable { mutableStateOf(HomeSection.Session) }
 
     val searchBorder by animateColorAsState(
         targetValue = if (focused) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else Color.Transparent,
@@ -111,222 +120,318 @@ fun HomeScreen(
     val activeStatus = (state.status ?: state.statusMessage?.let(::classifyPlayerStatus))
         ?.takeUnless { state.statusDismissed }
 
-    val contentKey = when {
+    val statusKey = when {
         state.isLoading -> "loading"
         activeStatus != null -> "status:${activeStatus.code}:${activeStatus.message}:${state.statusDetail.orEmpty()}"
-        state.player.currentTrack != null -> "session"
-        else -> "idle"
+        else -> "none"
     }
 
     Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Box(Modifier.fillMaxSize()) {
-            Column(
+            val favorites = state.player.favorites
+            val listeningHistory = state.player.listeningHistory
+            LazyColumn(
                 Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .imePadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(top = 12.dp, bottom = if (state.player.currentTrack == null) 28.dp else 116.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                    .imePadding(),
+                contentPadding = PaddingValues(
+                    start = 20.dp,
+                    end = 20.dp,
+                    top = 12.dp,
+                    bottom = if (state.player.currentTrack == null) 28.dp else 116.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                // Editorial Top Bar
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        stringResource(R.string.home_title),
-                        style = MaterialTheme.typography.headlineLarge,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    IsleIconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
-                        Icon(
-                            painterResource(R.drawable.ic_settings),
-                            contentDescription = settingsDescription,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                item(key = "top-bar") {
+                    // Editorial Top Bar
+                    Row(
+                        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            stringResource(R.string.home_title),
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = MaterialTheme.colorScheme.onBackground,
                         )
+                        IsleIconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
+                            Icon(
+                                painterResource(R.drawable.ic_settings),
+                                contentDescription = settingsDescription,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
 
-                updateNotice()
+                item(key = "update-notice") { updateNotice() }
 
-                // Recessed Search / Link Input
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = IsleColors.recessed,
-                        border = BorderStroke(1.dp, searchBorder),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                item(key = "search-bar") {
+                    // Recessed Search / Link Input
+                    Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = IsleColors.recessed,
+                            border = BorderStroke(1.dp, searchBorder),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Icon(
-                                painterResource(R.drawable.ic_search),
-                                contentDescription = null,
-                                tint = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            BasicTextField(
-                                value = state.input,
-                                onValueChange = onInputChange,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp, vertical = 14.dp)
-                                    .onFocusChanged { focused = it.isFocused },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                singleLine = true,
-                                readOnly = state.isLoading,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(
-                                    onSearch = { if (state.input.isNotBlank() && !state.isLoading) onSubmit() },
-                                ),
-                                decorationBox = { inner ->
-                                    Box(contentAlignment = Alignment.CenterStart) {
-                                        if (state.input.isEmpty()) {
-                                            Text(
-                                                stringResource(R.string.home_search_placeholder),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        inner()
-                                    }
-                                },
-                            )
-                            if (state.input.isNotEmpty()) {
-                                IsleIconButton(onClick = { onInputChange("") }, modifier = Modifier.size(48.dp)) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_close),
-                                        contentDescription = clearDescription,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            } else if (!state.isLoading) {
-                                IsleIconButton(
-                                    onClick = {
-                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                        val pasted = clipboard?.primaryClip
-                                            ?.takeIf { it.itemCount > 0 }
-                                            ?.getItemAt(0)
-                                            ?.coerceToText(context)
-                                            ?.toString()
-                                            ?.replace(Regex("[\\r\\n]+"), " ")
-                                            ?.trim()
-                                            ?.takeIf { it.isNotEmpty() }
-                                        if (pasted != null) onInputChange(pasted)
-                                    },
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_content_paste),
-                                        contentDescription = pasteDescription,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                            val canSubmit = state.input.isNotBlank() && !state.isLoading
-                            Surface(
-                                onClick = { if (canSubmit) onSubmit() },
-                                enabled = canSubmit,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .semantics { contentDescription = searchDescription },
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (canSubmit) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    if (state.isLoading) {
-                                        CircularProgressIndicator(
-                                            Modifier.size(18.dp),
-                                            color = MaterialTheme.colorScheme.primary,
-                                            strokeWidth = 2.dp,
-                                        )
-                                    } else {
+                                Icon(
+                                    painterResource(R.drawable.ic_search),
+                                    contentDescription = null,
+                                    tint = if (focused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                BasicTextField(
+                                    value = state.input,
+                                    onValueChange = onInputChange,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 12.dp, vertical = 14.dp)
+                                        .onFocusChanged { focused = it.isFocused },
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    singleLine = true,
+                                    readOnly = state.isLoading,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = { if (state.input.isNotBlank() && !state.isLoading) onSubmit() },
+                                    ),
+                                    decorationBox = { inner ->
+                                        Box(contentAlignment = Alignment.CenterStart) {
+                                            if (state.input.isEmpty()) {
+                                                Text(
+                                                    stringResource(R.string.home_search_placeholder),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            inner()
+                                        }
+                                    },
+                                )
+                                if (state.input.isNotEmpty()) {
+                                    IsleIconButton(onClick = { onInputChange("") }, modifier = Modifier.size(48.dp)) {
                                         Icon(
-                                            painterResource(R.drawable.ic_arrow_forward),
-                                            contentDescription = null,
-                                            tint = if (canSubmit) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            painterResource(R.drawable.ic_close),
+                                            contentDescription = clearDescription,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                } else if (!state.isLoading) {
+                                    IsleIconButton(
+                                        onClick = {
+                                            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                            val pasted = clipboard?.primaryClip
+                                                ?.takeIf { it.itemCount > 0 }
+                                                ?.getItemAt(0)
+                                                ?.coerceToText(context)
+                                                ?.toString()
+                                                ?.replace(Regex("[\\r\\n]+"), " ")
+                                                ?.trim()
+                                                ?.takeIf { it.isNotEmpty() }
+                                            if (pasted != null) onInputChange(pasted)
+                                        },
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_content_paste),
+                                            contentDescription = pasteDescription,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
                                 }
+                                val canSubmit = state.input.isNotBlank() && !state.isLoading
+                                Surface(
+                                    onClick = { if (canSubmit) onSubmit() },
+                                    enabled = canSubmit,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .semantics { contentDescription = searchDescription },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (canSubmit) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (state.isLoading) {
+                                            CircularProgressIndicator(
+                                                Modifier.size(18.dp),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                strokeWidth = 2.dp,
+                                            )
+                                        } else {
+                                            Icon(
+                                                painterResource(R.drawable.ic_arrow_forward),
+                                                contentDescription = null,
+                                                tint = if (canSubmit) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Text(
+                            stringResource(R.string.home_search_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                        )
+                    }
+                }
+
+                if (statusKey != "none") {
+                    item(key = "status-card") {
+                        AnimatedContent(
+                            targetState = statusKey,
+                            transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
+                            label = "home-status-state",
+                        ) { key ->
+                            when {
+                                key == "loading" -> {
+                                    val isSearching = state.statusMessage == "Searching…" && state.input.isNotBlank()
+                                    StatusCard(
+                                        title = stringResource(if (isSearching) R.string.home_searching_title else R.string.home_loading_title),
+                                        message = if (isSearching) {
+                                            resources.getString(R.string.home_searching_message, state.input.trim())
+                                        } else {
+                                            stringResource(R.string.home_loading_message)
+                                        },
+                                        error = false,
+                                        actions = {
+                                            LinearProgressIndicator(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(CircleShape),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                trackColor = IsleColors.sliderInactiveTrack,
+                                            )
+                                        },
+                                    )
+                                }
+
+                                key.startsWith("status:") && activeStatus != null -> {
+                                    val status = mapStatus(activeStatus)
+                                    StatusCard(
+                                        title = status.title(context),
+                                        message = status.message(context),
+                                        error = status.severity == StatusSeverity.Error,
+                                        detail = status.detail ?: state.statusDetail,
+                                        actions = {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (StatusAction.Retry in status.actions && state.input.isNotBlank()) {
+                                                    TextButton(onClick = onSubmit, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                                        Text(stringResource(R.string.status_retry))
+                                                    }
+                                                }
+                                                if (StatusAction.Settings in status.actions) {
+                                                    TextButton(onClick = onOpenSettings, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                                        Text(stringResource(R.string.status_settings))
+                                                    }
+                                                }
+                                                TextButton(onClick = onDismissStatus, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                                    Text(stringResource(R.string.status_dismiss))
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
-                    Text(
-                        stringResource(R.string.home_search_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp),
+                }
+
+                item(key = "section-tabs") {
+                    HomeSectionTabs(
+                        selected = selectedSection,
+                        favoritesCount = favorites.size,
+                        historyCount = listeningHistory.size,
+                        onSelect = { selectedSection = it },
                     )
                 }
 
-                AnimatedContent(
-                    targetState = contentKey,
-                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
-                    label = "home-body-state",
-                ) { key ->
-                    when {
-                        key == "loading" -> StatusCard(
-                            title = stringResource(R.string.home_searching_title),
-                            message = resources.getString(R.string.home_searching_message, state.input.trim()),
-                            error = false,
-                            actions = {
-                                LinearProgressIndicator(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clip(CircleShape),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    trackColor = IsleColors.sliderInactiveTrack,
-                                )
-                            },
-                        )
-
-                        key.startsWith("status:") && activeStatus != null -> {
-                            val status = mapStatus(activeStatus)
-                            StatusCard(
-                                title = status.title(context),
-                                message = status.message(context),
-                                error = status.severity == StatusSeverity.Error,
-                                detail = status.detail ?: state.statusDetail,
-                                actions = {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (StatusAction.Retry in status.actions && state.input.isNotBlank()) {
-                                            TextButton(onClick = onSubmit, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                                                Text(stringResource(R.string.status_retry))
-                                            }
-                                        }
-                                        if (StatusAction.Settings in status.actions) {
-                                            TextButton(onClick = onOpenSettings, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                                                Text(stringResource(R.string.status_settings))
-                                            }
-                                        }
-                                        TextButton(onClick = onDismissStatus, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                                            Text(stringResource(R.string.status_dismiss))
-                                        }
-                                    }
-                                },
+                when (selectedSection) {
+                    HomeSection.Session -> item(key = "session-body") {
+                        if (state.player.currentTrack != null) {
+                            HomeActiveSession(
+                                state = state.player,
+                                onOpenPlayer = onOpenPlayer,
+                                onOpenQueue = onOpenQueue,
                             )
+                        } else {
+                            HomeIdleState()
                         }
+                    }
 
-                        key == "session" -> HomeActiveSession(
-                            state = state.player,
-                            onOpenPlayer = onOpenPlayer,
-                            onOpenQueue = onOpenQueue,
-                        )
+                    HomeSection.Favorites -> {
+                        if (favorites.isEmpty()) {
+                            item(key = "favorites-empty") {
+                                LibraryEmptyState(
+                                    icon = R.drawable.ic_favorite_border,
+                                    title = stringResource(R.string.favorites_empty_title),
+                                    message = stringResource(R.string.favorites_empty_message),
+                                )
+                            }
+                        } else {
+                            item(key = "favorites-header") {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(stringResource(R.string.favorites_title), style = MaterialTheme.typography.titleLarge)
+                                    TextButton(onClick = { onCommand(PlayerCommand.PlayFavorites(0)) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                        Text(stringResource(R.string.favorites_play_all))
+                                    }
+                                }
+                            }
+                            itemsIndexed(favorites, key = { index, track -> "fav:$index:${track.originalUrl}" }) { index, track ->
+                                LibraryTrackRow(
+                                    track = track,
+                                    playLabel = stringResource(R.string.library_play),
+                                    removeLabel = stringResource(R.string.favorite_remove),
+                                    onPlay = { onCommand(PlayerCommand.PlayFavorites(index)) },
+                                    onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+                                )
+                            }
+                        }
+                    }
 
-                        else -> HomeIdleState()
+                    HomeSection.History -> {
+                        if (listeningHistory.isEmpty()) {
+                            item(key = "history-empty") {
+                                LibraryEmptyState(
+                                    icon = R.drawable.ic_music_note,
+                                    title = stringResource(R.string.history_empty_title),
+                                    message = stringResource(R.string.history_empty_message),
+                                )
+                            }
+                        } else {
+                            item(key = "history-header") {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(stringResource(R.string.history_title), style = MaterialTheme.typography.titleLarge)
+                                    TextButton(onClick = { onCommand(PlayerCommand.ClearListeningHistory) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                        Text(stringResource(R.string.history_clear))
+                                    }
+                                }
+                            }
+                            itemsIndexed(listeningHistory, key = { index, track -> "hist:$index:${track.originalUrl}" }) { _, track ->
+                                LibraryTrackRow(
+                                    track = track,
+                                    playLabel = stringResource(R.string.library_play),
+                                    onPlay = { onPlayTrack(track) },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -340,6 +445,128 @@ fun HomeScreen(
                     onOpenPlayer = onOpenPlayer,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
+            }
+        }
+    }
+}
+
+private enum class HomeSection { Session, Favorites, History }
+
+@Composable
+private fun HomeSectionTabs(
+    selected: HomeSection,
+    favoritesCount: Int,
+    historyCount: Int,
+    onSelect: (HomeSection) -> Unit,
+) {
+    val tabs = listOf(
+        HomeSection.Session to stringResource(R.string.home_tab_session),
+        HomeSection.Favorites to if (favoritesCount > 0) "${stringResource(R.string.home_tab_favorites)} · $favoritesCount" else stringResource(R.string.home_tab_favorites),
+        HomeSection.History to if (historyCount > 0) "${stringResource(R.string.home_tab_history)} · $historyCount" else stringResource(R.string.home_tab_history),
+    )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = IsleColors.recessed,
+        border = BorderStroke(1.dp, IsleColors.subtleBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(4.dp)
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            tabs.forEach { (section, label) ->
+                val active = selected == section
+                val containerColor by animateColorAsState(
+                    targetValue = if (active) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+                    animationSpec = tween(160),
+                    label = "home-tab-bg",
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = containerColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .selectable(
+                            selected = active,
+                            role = Role.Tab,
+                            onClick = { onSelect(section) },
+                        ),
+                ) {
+                    Box(Modifier.padding(horizontal = 8.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryEmptyState(icon: Int, title: String, message: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 24.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier.size(44.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    painterResource(icon),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun LibraryTrackRow(
+    track: TrackItem,
+    playLabel: String,
+    removeLabel: String? = null,
+    onPlay: () -> Unit,
+    onRemove: (() -> Unit)? = null,
+) {
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Column(Modifier.weight(1f).padding(end = 4.dp)) {
+                Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                track.artist?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+            TextButton(onClick = onPlay, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) { Text(playLabel) }
+            if (onRemove != null && removeLabel != null) {
+                IsleIconButton(onClick = onRemove, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        painterResource(R.drawable.ic_close),
+                        contentDescription = removeLabel,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 package io.github.stevenzektyramadhan.isle.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
@@ -8,8 +9,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -19,6 +23,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -143,12 +151,58 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
             } else {
                 LazyColumn(Modifier.weight(1f, fill = false)) {
                     itemsIndexed(state.queue) { index, item ->
-                        TrackRow(
-                            index = index + 1,
-                            title = item.title,
-                            artist = item.artist,
-                            duration = item.durationSecs?.let(::formatPlayerTime) ?: "--:--",
-                        )
+                        var menuExpanded by remember { mutableStateOf(false) }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            TrackRow(
+                                index = index + 1,
+                                title = item.title,
+                                artist = item.artist,
+                                duration = item.durationSecs?.let(::formatPlayerTime) ?: "--:--",
+                                modifier = Modifier.weight(1f),
+                            )
+                            Box {
+                                IsleIconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_more_vert),
+                                        contentDescription = stringResource(R.string.queue_item_actions),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = menuExpanded,
+                                    onDismissRequest = { menuExpanded = false },
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.queue_move_up)) },
+                                        enabled = index > 0,
+                                        leadingIcon = { Icon(painterResource(R.drawable.ic_chevron_up), null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCommand(PlayerCommand.MoveQueueItem(index, index - 1))
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.queue_move_down)) },
+                                        enabled = index < state.queue.lastIndex,
+                                        leadingIcon = { Icon(painterResource(R.drawable.ic_chevron_down), null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCommand(PlayerCommand.MoveQueueItem(index, index + 1))
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.queue_remove), color = MaterialTheme.colorScheme.error) },
+                                        leadingIcon = { Icon(painterResource(R.drawable.ic_close), null, tint = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCommand(PlayerCommand.RemoveQueueItem(index))
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         if (index < state.queue.lastIndex) {
                             HorizontalDivider(color = IsleColors.divider)
                         }
