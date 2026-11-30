@@ -25,7 +25,7 @@ object SharedInput {
 
     private fun isSupportedLink(value: String): Boolean = value.startsWith("spotify:", ignoreCase = true) || try {
         val uri = URI(value)
-        uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)
+        (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)) && !uri.host.isNullOrBlank()
     } catch (_: Exception) {
         false
     }

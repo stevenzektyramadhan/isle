@@ -82,15 +82,6 @@ class MainActivity : ComponentActivity() {
             var dismissedStatusKey by rememberSaveable { mutableStateOf("") }
             val statusKey = "${playerState.statusMessage.orEmpty()}|${playerState.statusDetail.orEmpty()}#$submitCount"
 
-            LaunchedEffect(Unit) {
-                incomingSharedInput.value?.let { (id, shared) ->
-                    input = shared
-                    submitCount++
-                    dismissedStatusKey = ""
-                    playerViewModel.submit(shared)
-                    if (incomingSharedInput.value?.first == id) incomingSharedInput.value = null
-                }
-            }
             LaunchedEffect(incomingSharedInput.value) {
                 incomingSharedInput.value?.let { (id, shared) ->
                     input = shared

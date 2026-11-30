@@ -136,7 +136,7 @@ class PlayerEngine internal constructor(private val context: Context) {
     fun dispatch(command: PlayerCommand) {
         android.util.Log.i("IsleTrace", "command=${command::class.simpleName}")
         check(Looper.myLooper() == Looper.getMainLooper())
-        if (command is PlayerCommand.SubmitInput && visible && controller == null) {
+        if ((command is PlayerCommand.SubmitInput || command is PlayerCommand.PlayFavorites) && visible && controller == null) {
             scope.launch {
                 try { awaitSession() } catch (_: java.util.concurrent.ExecutionException) {}
             }
@@ -201,10 +201,13 @@ class PlayerEngine internal constructor(private val context: Context) {
         visible = isVisible
         if (isVisible) {
             retryForegroundIfBlocked()
-        } else if (foregroundStartBlocked && (player.playWhenReady || state.value.isPlaying)) {
-            foregroundStartBlocked = false
-            disconnect()
-            coordinator.unavailable("Background playback unavailable; open Isle and try again", "service:fgs_blocked")
+        } else {
+            coordinator.flushSession()
+            if (foregroundStartBlocked && (player.playWhenReady || state.value.isPlaying)) {
+                foregroundStartBlocked = false
+                disconnect()
+                coordinator.unavailable("Background playback unavailable; open Isle and try again", "service:fgs_blocked")
+            }
         }
     }
 

@@ -77,4 +77,5 @@ sealed interface PlayerCommand {
     data object ClearListeningHistory : PlayerCommand
     data class SetSleepTimer(val preset: SleepTimerPreset) : PlayerCommand
     data object CancelSleepTimer : PlayerCommand
+    data class PlayFavorites(val startIndex: Int = 0) : PlayerCommand
 }

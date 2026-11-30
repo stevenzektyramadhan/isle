@@ -52,6 +52,7 @@ internal class PlaybackCoordinator(
     private var restoredPosition: Long? = null
     private var timerJob: Job? = null
     private var historyGeneration = -1L
+    private var lastProgressSaveMillis = 0L
     private val mutableState = MutableStateFlow(PlayerState())
     val state = mutableState.asStateFlow()
     private val preferences = settings?.let { store ->
@@ -85,7 +86,7 @@ internal class PlaybackCoordinator(
                     launchActivation(track, QueueManager.Origin.Manual, current)
                 }
             }
-            PlayerCommand.Stop -> { invalidate(); queue.stop(); halt(null) }
+            PlayerCommand.Stop -> { cancelSleepTimer(); invalidate(); queue.stop(); halt(null) }
             PlayerCommand.TogglePlayPause -> setPlaying(!playWhenReady)
             PlayerCommand.Play -> setPlaying(true)
             PlayerCommand.Pause -> setPlaying(false)
@@ -122,6 +123,7 @@ internal class PlaybackCoordinator(
             PlayerCommand.ClearListeningHistory -> { mutableState.update { it.copy(listeningHistory = emptyList()) }; preferences?.history(emptyList()) }
             is PlayerCommand.SetSleepTimer -> setSleepTimer(command.preset)
             PlayerCommand.CancelSleepTimer -> cancelSleepTimer()
+            is PlayerCommand.PlayFavorites -> playTracks(state.value.favorites.drop(command.startIndex.coerceAtLeast(0)))
         }
     }
 
@@ -143,7 +145,17 @@ internal class PlaybackCoordinator(
         val position = positionSecs.coerceIn(0, duration ?: Long.MAX_VALUE)
         val changed = state.value.elapsedSecs != position
         mutableState.update { it.copy(elapsedSecs = position, durationSecs = duration) }
-        if (changed) saveSession()
+        val now = nowMillis()
+        if (changed && now - lastProgressSaveMillis >= 10_000L) saveSession(now)
+    }
+
+    private fun playTracks(tracks: List<TrackItem>) {
+        if (tracks.isEmpty()) return
+        val current = invalidate()
+        queue.resetErrors()
+        playWhenReady = true
+        val track = queue.acceptInput(tracks) ?: return
+        launchActivation(track, QueueManager.Origin.Manual, current)
     }
 
     private fun submit(input: String) {
@@ -344,7 +356,7 @@ internal class PlaybackCoordinator(
         if (playing && acceptsInstalled(installedGeneration) && historyGeneration != installedGeneration) {
             historyGeneration = installedGeneration
             queue.current?.let { track ->
-                val history = (listOf(track) + state.value.listeningHistory).take(200)
+                val history = (listOf(track) + state.value.listeningHistory.filterNot { it.originalUrl == track.originalUrl }).take(200)
                 mutableState.update { it.copy(listeningHistory = history) }; preferences?.history(history)
             }
         }
@@ -364,8 +376,10 @@ internal class PlaybackCoordinator(
             launchActivation(track, QueueManager.Origin.Manual, current)
             return
         }
-        if (!ready) output.play(false)
-        else if (!state.value.isLoading) {
+        if (!ready) {
+            output.play(false)
+            saveSession()
+        } else if (!state.value.isLoading) {
             val current = generation
             job = scope.launch {
                 try { output.connect(); if (current == generation && playWhenReady) output.play(true) }
@@ -411,7 +425,15 @@ internal class PlaybackCoordinator(
         }
     }
     private fun cancelSleepTimer() { timerJob?.cancel(); timerJob = null; mutableState.update { it.copy(sleepTimer = null, sleepTimerDeadlineMillis = null) } }
-    private fun saveSession() { preferences?.let { if (it.isRestored()) it.session(SavedSession(queue.current, queue.queue, state.value.elapsedSecs)) } }
+    fun flushSession() = saveSession()
+    private fun saveSession(now: Long = nowMillis()) {
+        preferences?.let {
+            if (it.isRestored()) {
+                lastProgressSaveMillis = now
+                it.session(SavedSession(queue.current, queue.queue, state.value.elapsedSecs))
+            }
+        }
+    }
     private fun safeServiceDetail(error: Throwable): String {
         val causeName = error.cause?.let { it::class.simpleName } ?: error::class.simpleName ?: "err"
         return "service:$causeName"

@@ -60,7 +60,8 @@ class PlaybackCoordinatorTest {
 
     @Test fun earlyPlaybackAddsToSavedListeningHistory() = runBlocking {
         val item = TrackItem("a", "Alpha", null, "https://youtube.com/watch?v=a", 10)
-        val snapshot = PlayerSettings(session = SavedSession(item, emptyList(), 3), listeningHistory = listOf(item))
+        val previous = item.copy(id = "prev", title = "Previous", originalUrl = "https://youtube.com/watch?v=prev")
+        val snapshot = PlayerSettings(session = SavedSession(item, emptyList(), 3), listeningHistory = listOf(item, previous))
         val gate = CompletableDeferred<Unit>()
         val store = object : LibraryStore(snapshot) {
             override suspend fun read(): PlayerSettings { gate.await(); return snapshot }
@@ -72,7 +73,7 @@ class PlaybackCoordinatorTest {
             yield(); coordinator.settled()
             coordinator.playingChanged(true)
             yield()
-            assertEquals(listOf(item, item), store.saved.listeningHistory)
+            assertEquals(listOf(item, previous), store.saved.listeningHistory)
         } finally { coordinator.release() }
     }
 
@@ -913,6 +914,47 @@ class PlaybackCoordinatorTest {
             coordinator.settled()
             assertEquals("Playback failed", coordinator.state.value.statusMessage)
             assertEquals("exo:timeout", coordinator.state.value.statusDetail)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun favoritesPlayAsPlaylistThenAutoplayAfterExhausted() = runBlocking {
+        val a = TrackItem("a", "Alpha", "Artist", "https://youtube.com/watch?v=a", 10)
+        val b = TrackItem("b", "Beta", "Artist", "https://youtube.com/watch?v=b", 10)
+        val c = TrackItem("c", "Gamma", "Artist", "https://youtube.com/watch?v=c", 10)
+        val radioCalls = mutableListOf<String>()
+        val metadataCalls = mutableListOf<String>()
+        val source = ExtractorRepository { target, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> { radioCalls.add(target); track("r", "Related") }
+                else -> { metadataCalls.add(target); track("m", "Meta") }
+            }
+        }
+        val store = LibraryStore(PlayerSettings(favorites = listOf(a, b, c)))
+        val output = Output()
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(source, this, output, settings = store, timing = Timing({ 0L }, {}))
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.PlayFavorites(1))
+            coordinator.settled()
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+            assertEquals(listOf("c"), coordinator.state.value.queue.map { it.id })
+            assertTrue(metadataCalls.isEmpty())
+            assertTrue(radioCalls.isEmpty())
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("c", coordinator.state.value.currentTrack?.id)
+            assertTrue(coordinator.state.value.queue.isEmpty())
+            assertTrue(radioCalls.isEmpty())
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("r", coordinator.state.value.currentTrack?.id)
+            assertEquals(1, radioCalls.size)
+
+            coordinator.dispatch(PlayerCommand.PlayFavorites(99))
+            assertEquals("r", coordinator.state.value.currentTrack?.id)
         } finally { coordinator.release() }
     }
 }

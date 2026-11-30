@@ -50,7 +50,7 @@ private fun trackJson(track: TrackItem) = buildJsonObject {
 }
 private fun readTrack(value: JsonElement): TrackItem {
     val obj = value.jsonObject
-    return TrackItem(obj.getValue("id").jsonPrimitive.content, obj.getValue("title").jsonPrimitive.content, obj["artist"]?.jsonPrimitive?.content, obj.getValue("url").jsonPrimitive.content, obj["duration"]?.jsonPrimitive?.longOrNull)
+    return TrackItem(obj.getValue("id").jsonPrimitive.content, obj.getValue("title").jsonPrimitive.content, obj["artist"]?.jsonPrimitive?.contentOrNull, obj.getValue("url").jsonPrimitive.content, obj["duration"]?.jsonPrimitive?.longOrNull)
 }
 internal fun encodeTracks(tracks: List<TrackItem>): String = JsonArray(tracks.map(::trackJson)).toString()
 internal fun decodeTracks(value: String?): List<TrackItem> = try { value?.let { Json.parseToJsonElement(it).jsonArray.map(::readTrack) } ?: emptyList() } catch (_: IllegalArgumentException) { emptyList() } catch (_: NoSuchElementException) { emptyList() }
@@ -59,5 +59,5 @@ internal fun encodeSession(value: SavedSession): String = buildJsonObject {
 }.toString()
 internal fun decodeSession(value: String): SavedSession? = try {
     val obj = Json.parseToJsonElement(value).jsonObject
-    SavedSession(obj["current"]?.let(::readTrack), obj.getValue("queue").jsonArray.map(::readTrack), obj.getValue("position").jsonPrimitive.long.coerceAtLeast(0))
+    SavedSession(obj["current"]?.takeUnless { it is JsonNull }?.let(::readTrack), obj.getValue("queue").jsonArray.map(::readTrack), obj.getValue("position").jsonPrimitive.long.coerceAtLeast(0))
 } catch (_: IllegalArgumentException) { null } catch (_: NoSuchElementException) { null }
