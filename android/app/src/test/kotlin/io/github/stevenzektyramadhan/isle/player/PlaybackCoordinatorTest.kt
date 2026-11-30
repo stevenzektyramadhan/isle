@@ -11,6 +11,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackCoordinatorTest {
+    private fun track(id: String, title: String) = """{"id":"$id","title":"$title","uploader":"Artist","url":"https://www.youtube.com/watch?v=$id","webpage_url":"https://www.youtube.com/watch?v=$id","duration":10}"""
+    private fun tracks(vararg entries: Pair<String, String>) = entries.joinToString("\n") { (id, title) -> track(id, title) }
     private fun PlaybackCoordinator(extractor: ExtractorRepository, scope: CoroutineScope, output: PlaybackOutput, nowMillis: () -> Long = { System.nanoTime() / 1_000_000 }) =
         io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(extractor, scope, output, timing = Timing(nowMillis, {}), nowMillis = nowMillis)
     private suspend fun PlaybackCoordinator.settled() = withTimeout(5_000) { state.first { !it.isLoading } }
@@ -29,10 +31,10 @@ class PlaybackCoordinatorTest {
 
     private fun repository(stream: suspend () -> Unit = {}) = ExtractorRepository { target, args ->
         when {
-            "-j" in args -> { stream(); """{"url":"https://8.8.8.8/stream","http_headers":{}}""" }
+            "-f" in args -> { stream(); """{"url":"https://8.8.8.8/stream","http_headers":{}}""" }
             target == "ytsearch3:bad" -> throw ExtractorError.Failed
-            "--playlist-end" in args -> "a:::Alpha:::a\nb:::Beta:::b\nc:::Gamma:::c\nd:::Delta:::d\ne:::Epsilon:::e"
-            else -> "z:::Zeta:::Artist:::https://www.youtube.com/watch?v=z:::10"
+            "--playlist-end" in args -> tracks("a" to "Alpha", "b" to "Beta", "c" to "Gamma", "d" to "Delta", "e" to "Epsilon")
+            else -> track("z", "Zeta")
         }
     }
 
@@ -249,12 +251,12 @@ class PlaybackCoordinatorTest {
                         lookupStarted.complete(Unit)
                         lookupResult.await()
                     }
-                    "-j" in args -> {
+                    "-f" in args -> {
                         resolutions++
                         if (resolutions == 2) { activationStarted.complete(Unit); activationGate.await() }
                         """{"url":"https://8.8.8.8/stream"}"""
                     }
-                    else -> "a:::Alpha:::https://www.youtube.com/watch?v=a\nb:::Beta:::https://www.youtube.com/watch?v=b\nc:::Gamma:::https://www.youtube.com/watch?v=c"
+                    else -> tracks("a" to "Alpha", "b" to "Beta", "c" to "Gamma")
                 }
             }
             val output = Output()
@@ -274,6 +276,65 @@ class PlaybackCoordinatorTest {
                 assertEquals(if (command == PlayerCommand.Stop) null else if (command == PlayerCommand.Next) "c" else "a", coordinator.state.value.currentTrack?.id)
             } finally { coordinator.release() }
         }
+    }
+
+    @Test fun retainedTrackErrorDoesNotCancelPendingSearch() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val result = CompletableDeferred<String>()
+        val source = ExtractorRepository { target, args ->
+            when {
+                target == "ytsearch3:pending" -> { started.complete(Unit); result.await() }
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            val oldGeneration = coordinator.generation
+            val track = coordinator.state.value.currentTrack!!
+            coordinator.dispatch(PlayerCommand.SubmitInput("pending"))
+            withTimeout(5_000) { started.await() }
+            coordinator.playerError(oldGeneration, "old") { track }
+            coordinator.retry(track, oldGeneration)
+            assertTrue(coordinator.state.value.isLoading)
+            result.complete(track("b", "Beta"))
+            withTimeout(5_000) { coordinator.settled() }
+            assertEquals(listOf("a", "b"), output.installed)
+            coordinator.playerError(oldGeneration, "old") { track }
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+            assertFalse(coordinator.state.value.isLoading)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun playDuringFailedSearchResumesRetainedPausedTrack() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val result = CompletableDeferred<String>()
+        val source = ExtractorRepository { target, args ->
+            when {
+                target == "ytsearch3:pending" -> { started.complete(Unit); result.await() }
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            coordinator.dispatch(PlayerCommand.Pause)
+            coordinator.dispatch(PlayerCommand.SubmitInput("pending"))
+            withTimeout(5_000) { started.await() }
+            coordinator.dispatch(PlayerCommand.Play)
+            assertFalse(output.playing)
+            result.completeExceptionally(ExtractorError.Failed)
+            withTimeout(5_000) { coordinator.settled() }
+            assertTrue(output.playing)
+            assertEquals(listOf("a"), output.installed)
+            assertEquals("a", coordinator.state.value.currentTrack?.id)
+        } finally { coordinator.release() }
     }
 
     @Test fun failedInputPreservesQueueHistoryAndPlayingTrack() = runBlocking {
@@ -299,10 +360,10 @@ class PlaybackCoordinatorTest {
             val source = ExtractorRepository { target, args ->
                 when {
                     target == "ytsearch3:pending" -> { lookupStarted.complete(Unit); lookupResult.await() }
-                    "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
-                    "--playlist-end" in args -> "a:::Alpha:::https://www.youtube.com/watch?v=a\nb:::Beta:::https://www.youtube.com/watch?v=b\nc:::Gamma:::https://www.youtube.com/watch?v=c"
-                    "-I" in args -> "b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10\nc:::Gamma:::Artist:::https://www.youtube.com/watch?v=c:::10"
-                    else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                    "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                    "--playlist-end" in args -> tracks("a" to "Alpha", "b" to "Beta", "c" to "Gamma")
+                    "-I" in args -> tracks("b" to "Beta", "c" to "Gamma")
+                    else -> track("a", "Alpha")
                 }
             }
             val output = Output()
@@ -343,8 +404,8 @@ class PlaybackCoordinatorTest {
         val source = ExtractorRepository { target, args ->
             when {
                 target == "ytsearch3:pending" -> { lookupStarted.complete(Unit); lookupResult.await() }
-                "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
-                else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                else -> track("a", "Alpha")
             }
         }
         val output = Output()
@@ -356,7 +417,7 @@ class PlaybackCoordinatorTest {
             coordinator.dispatch(PlayerCommand.SubmitInput("pending"))
             withTimeout(5_000) { lookupStarted.await() }
             coordinator.ended(oldGeneration)
-            lookupResult.complete("b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10")
+            lookupResult.complete(track("b", "Beta"))
             coordinator.settled()
             coordinator.ended(oldGeneration)
             assertEquals(listOf("a", "b"), output.installed)
@@ -433,9 +494,9 @@ class PlaybackCoordinatorTest {
         val gate = CompletableDeferred<Unit>()
         val source = ExtractorRepository { target, args ->
             if (target == "ytsearch3:old") withContext(NonCancellable) { entered.complete(Unit); gate.await(); finished.complete(Unit) }
-            if ("-j" in args) """{"url":"https://8.8.8.8/stream"}"""
-            else if (target == "ytsearch3:old") "old:::Old:::Artist:::https://www.youtube.com/watch?v=old:::10"
-            else "new:::New:::Artist:::https://www.youtube.com/watch?v=new:::10"
+            if ("-f" in args) """{"url":"https://8.8.8.8/stream"}"""
+            else if (target == "ytsearch3:old") track("old", "Old")
+            else track("new", "New")
         }
         val output = Output()
         val coordinator = PlaybackCoordinator(source, this, output)
@@ -455,12 +516,12 @@ class PlaybackCoordinatorTest {
         var relatedCalls = 0
         val source = ExtractorRepository { _, args ->
             when {
-                "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
                 "-I" in args -> {
                     relatedCalls++
-                    "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10\nb:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10"
+                    tracks("a" to "Alpha", "b" to "Beta")
                 }
-                else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                else -> track("a", "Alpha")
             }
         }
         val output = Output()
@@ -484,9 +545,9 @@ class PlaybackCoordinatorTest {
         val lookupDone = CompletableDeferred<Unit>()
         val source = ExtractorRepository { _, args ->
             when {
-                "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
-                "-I" in args -> { calls++; lookupDone.complete(Unit); "b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10" }
-                else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> { calls++; lookupDone.complete(Unit); track("b", "Beta") }
+                else -> track("a", "Alpha")
             }
         }
         val output = Output()
@@ -510,9 +571,9 @@ class PlaybackCoordinatorTest {
         val lines = mutableListOf<String>()
         val source = ExtractorRepository { _, args ->
             when {
-                "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
-                "-I" in args -> if (++calls == 1) "" else "b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10"
-                else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> if (++calls == 1) "" else track("b", "Beta")
+                else -> track("a", "Alpha")
             }
         }
         val output = Output()
@@ -537,10 +598,10 @@ class PlaybackCoordinatorTest {
         val gate = CompletableDeferred<Unit>()
         val source = ExtractorRepository { target, args ->
             when {
-                "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
-                "-I" in args -> withContext(NonCancellable) { started.complete(Unit); gate.await(); "b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10" }
-                target == "ytsearch3:new" -> "c:::New:::Artist:::https://www.youtube.com/watch?v=c:::10"
-                else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> withContext(NonCancellable) { started.complete(Unit); gate.await(); track("b", "Beta") }
+                target == "ytsearch3:new" -> track("c", "New")
+                else -> track("a", "Alpha")
             }
         }
         val output = Output()
@@ -607,14 +668,14 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun radioLookupReportsOutcomeAndDurationWithoutInputData() = runBlocking {
-        for ((response, outcome) in listOf("b:::Beta:::Artist:::https://www.youtube.com/watch?v=b:::10" to "success", "" to "no_results")) {
+        for ((response, outcome) in listOf(track("b", "Beta") to "success", "" to "no_results")) {
             var now = 10L
             val lines = mutableListOf<String>()
             val source = ExtractorRepository { _, args ->
                 when {
-                    "-j" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                    "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
                     "-I" in args -> { now = 42L; response }
-                    else -> "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                    else -> track("a", "Alpha")
                 }
             }
             val coordinator = PlaybackCoordinator(source, this, Output(), timing = Timing({ now }, lines::add))
@@ -636,8 +697,8 @@ class PlaybackCoordinatorTest {
             ExtractorError.Failed to "Playback failed",
         )) {
             val source = ExtractorRepository { _, args ->
-                if ("-j" in args) throw error
-                "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+                if ("-f" in args) throw error
+                track("a", "Alpha")
             }
             val coordinator = PlaybackCoordinator(source, this, Output())
             try {
@@ -652,11 +713,11 @@ class PlaybackCoordinatorTest {
         val source = ExtractorRepository(newPipe = {
             io.github.stevenzektyramadhan.isle.model.StreamInfo("https://8.8.8.8/np", null)
         }) { _, args ->
-            if ("-j" in args) {
+            if ("-f" in args) {
                 val client = args.last().substringAfter("player_client=")
                 clients.add(client)
                 """{"url":"https://8.8.8.8/$client"}"""
-            } else "a:::Alpha:::Artist:::https://www.youtube.com/watch?v=a:::10"
+            } else track("a", "Alpha")
         }
         val coordinator = PlaybackCoordinator(source, this, Output())
         try {

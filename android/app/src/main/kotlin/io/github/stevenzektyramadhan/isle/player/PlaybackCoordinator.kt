@@ -147,6 +147,7 @@ internal class PlaybackCoordinator(
                         launchActivation(interrupted.track, interrupted.origin, current)
                         return@launch
                     }
+                    if (intentVersion != submittedIntentVersion && acceptsInstalled(installedGeneration) && pendingEndGeneration == null) output.play(playWhenReady)
                     val detail = when (error) {
                         ExtractorError.Failed -> "lookup:Failed"
                         ExtractorError.PrivateNetwork -> "input:${io.github.stevenzektyramadhan.isle.domain.InputClassifier.lastPrivateDetail ?: "private"}"
@@ -270,14 +271,14 @@ internal class PlaybackCoordinator(
     }
 
     fun playerError(current: Long, mediaId: String?, detail: String? = null, recoveryTrack: () -> TrackItem?) {
-        if (!acceptsInstalled(current) || mediaId == null || mediaId == consumedErrorMediaId) return
+        if (!acceptsInstalled(current) || pendingInputGeneration != null || mediaId == null || mediaId == consumedErrorMediaId) return
         consumedErrorMediaId = mediaId
         val track = recoveryTrack()
         if (track == null) activationFailed(current, detail = detail) else retry(track, current)
     }
 
     fun retry(track: TrackItem, current: Long) {
-        if (!acceptsInstalled(current)) return
+        if (!acceptsInstalled(current) || pendingInputGeneration != null) return
         val retryGeneration = generation
         val fromNewPipe = installedStrategy == StreamStrategy.NEWPIPE
         job?.cancel()
