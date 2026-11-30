@@ -67,7 +67,7 @@ class PlayerEngine internal constructor(private val context: Context) {
     private val streamClient = OkHttpClient.Builder()
         .dns(SpotifyDns())
         .proxy(Proxy.NO_PROXY)
-        .followRedirects(true)
+        .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(true)
         .fastFallback(true)

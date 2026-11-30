@@ -100,7 +100,7 @@ class ExtractorRepositoryTest {
         }) { target, args ->
             assertEquals("ytsearch3:Collection", target)
             assertTrue(args.contains("--flat-playlist"))
-            "yt:::Song:::Singer:::https://youtube.com/watch?v=yt:::123"
+            """{"id":"yt","title":"Song","uploader":"Singer","url":"https://youtube.com/watch?v=yt","duration":123}"""
         }
         assertEquals(listOf(TrackItem("yt", "Song", "Singer", "https://youtube.com/watch?v=yt", 123)), repository.resolveInputs("spotify:playlist:abc"))
     }
@@ -186,17 +186,36 @@ class ExtractorRepositoryTest {
     @Test fun playlistReturnsValidEntriesAndRequestsBoundedFlatExtraction() = runBlocking {
         val repository = ExtractorRepository { _, args ->
             assertTrue(args.containsAll(listOf("--flat-playlist", "--playlist-end", "200")))
-            "one:::First:::https://youtube.com/watch?v=one\nbroken\ntwo:::Second:::https://youtube.com/watch?v=two"
+            """{"id":"one","title":"First","url":"https://youtube.com/watch?v=one"}
+broken
+{"id":"two","title":"Second","url":"https://youtube.com/watch?v=two"}"""
         }
         assertEquals(listOf("one", "two"), repository.resolveInputs("https://youtube.com/playlist?list=abc").map { it.id })
+    }
+
+    @Test fun searchUsesFlatUrlAndPlaylistCapsResults() = runBlocking {
+        val repository = ExtractorRepository { target, args ->
+            assertTrue(args.containsAll(listOf("--flat-playlist", "-j")))
+            if (target.startsWith("ytsearch3:")) {
+                """{"id":"id","title":"歌曲 ::: \"Song\"","uploader":"歌手 ::: \"Artist\"","url":"https://youtube.com/flat","webpage_url":"https://youtube.com/other","duration":12.9}"""
+            } else {
+                (1..205).joinToString("\n") { """{"id":"$it","title":"Track $it","url":"https://youtube.com/$it"}""" }
+            }
+        }
+        val track = repository.resolveInputs("song").single()
+        assertEquals("歌曲 ::: \"Song\"", track.title)
+        assertEquals("歌手 ::: \"Artist\"", track.artist)
+        assertEquals("https://youtube.com/flat", track.originalUrl)
+        assertEquals(12L, track.durationSecs)
+        assertEquals(200, repository.resolveInputs("https://youtube.com/playlist?list=abc").size)
     }
 
     @Test fun relatedMixFailureFallsBackAndFiltersDuplicatesAndLimitsResults() = runBlocking {
         val repository = ExtractorRepository { target, _ ->
             if (target.startsWith("https://www.youtube.com/watch")) throw ExtractorError.Failed
             assertEquals("ytsearch50:Song (Official) Artist audio", target)
-            (listOf("anchor:::Other:::A:::https://youtube.com/a:::1", "x:::Song [Live]:::A:::https://youtube.com/x:::1", "a:::First:::A:::https://youtube.com/a:::1", "a:::Different:::A:::https://youtube.com/a:::1", "b:::First (Video):::A:::https://youtube.com/b:::1") +
-                (1..55).map { "id$it:::Unique $it:::A:::https://youtube.com/$it:::1" }).joinToString("\n")
+            (listOf("""{"id":"anchor","title":"Other","url":"https://youtube.com/a"}""", """{"id":"x","title":"Song [Live]","url":"https://youtube.com/x"}""", """{"id":"a","title":"First","url":"https://youtube.com/a"}""", """{"id":"a","title":"Different","url":"https://youtube.com/a"}""", """{"id":"b","title":"First (Video)","url":"https://youtube.com/b"}""") +
+                (1..55).map { """{"id":"id$it","title":"Unique $it","url":"https://youtube.com/$it"}""" }).joinToString("\n")
         }
         val result = repository.fetchRelated(anchor)
         assertEquals(50, result.size)
@@ -213,7 +232,7 @@ class ExtractorRepositoryTest {
 
     @Test fun privateInputAndUnsafeMixIdNeverReachExtractor() = runBlocking {
         val targets = mutableListOf<String>()
-        val repository = ExtractorRepository { target, _ -> targets.add(target); "id:::Title:::A:::https://youtube.com/id:::1" }
+        val repository = ExtractorRepository { target, _ -> targets.add(target); """{"id":"id","title":"Title","url":"https://youtube.com/id"}""" }
         try { repository.resolveInputs("http://127.0.0.1/playlist?list=x"); fail("expected rejection") } catch (_: ExtractorError.PrivateNetwork) { }
         repository.fetchRelated(anchor.copy(id = "a&list=evil"))
         assertEquals(listOf("ytsearch50:Song (Official) Artist audio"), targets)
@@ -228,11 +247,12 @@ class ExtractorRepositoryTest {
 
         val fallbackRepo = ExtractorRepository(newPipeTrack = { throw IllegalStateException("newpipe error") }) { _, _ ->
             ytDlpCalls++
-            "abc123:::Fallback Title:::Artist:::https://www.youtube.com/watch?v=abc123:::200"
+            """{"id":"abc123","title":"Fallback Title","uploader":"Artist","url":"https://incorrect.example/stream","webpage_url":"https://www.youtube.com/watch?v=abc123","duration":200}"""
         }
         val resolved = fallbackRepo.resolveInputs("https://youtu.be/abc123")
         assertEquals(1, ytDlpCalls)
         assertEquals("Fallback Title", resolved.single().title)
+        assertEquals("https://www.youtube.com/watch?v=abc123", resolved.single().originalUrl)
     }
 
     @Test fun skipNewPipeTriesAndroidWebBeforeVisionosAndRecordsSafeDiagnostics() = runBlocking {

@@ -8,14 +8,16 @@ import org.junit.Test
 
 class CoreTest {
     @Test fun metadataAndPlaylistRows() {
-        val track = parseMetadataLine("id:::Title:::Artist:::https://example.test/v:::203.9")
+        val track = parseMetadataLine("""{"id":"id","title":"音楽 ::: \"Title\"","uploader":"歌手 ::: \"Artist\"","url":"https://example.test/v","duration":203.9}""")
         assertEquals(203L, track?.durationSecs)
-        assertNull(parseMetadataLine("id:::Title:::Artist:::NA:::203"))
-        assertNull(parseMetadataLine("id:::Title:::Artist:::url:::1:::extra"))
-        assertNull(parseMetadataLine("id:::Title::::::url:::NA")?.artist)
-        assertNotNull(parseFlatPlaylistLine("id:::Title:::url"))
-        assertNull(parseFlatPlaylistLine("id::::::url"))
-        assertNull(parseFlatPlaylistLine("id:::Title:::NA"))
+        assertEquals("音楽 ::: \"Title\"", track?.title)
+        assertEquals("歌手 ::: \"Artist\"", track?.artist)
+        assertNull(parseMetadataLine("""{"id":"id","title":"Title","url":null}"""))
+        assertNull(parseMetadataLine("{broken}"))
+        assertNull(parseMetadataLine("""{"id":"id","title":"Title","url":"url","uploader":null}""")?.artist)
+        assertEquals("音楽 ::: \"Title\"", parseFlatPlaylistLine("""{"id":"id","title":"音楽 ::: \"Title\"","url":"url"}""")?.title)
+        assertNull(parseFlatPlaylistLine("""{"id":"id","title":"","url":"url"}"""))
+        assertNull(parseFlatPlaylistLine("""{"id":"id","title":"Title","url":"NA"}"""))
     }
 
     @Test fun streamJsonAndFallback() {

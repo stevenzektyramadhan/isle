@@ -7,6 +7,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import java.io.IOException
 
 /**
  * Splits unbounded HTTP GET requests into bounded Range chunks so progressive media
@@ -44,7 +45,7 @@ internal class ChunkedHttpDataSource(
         val chunkSpec = dataSpec.buildUpon().setLength(chunkBytes).build()
         val opened = upstream.open(chunkSpec)
         val total = parseContentRangeTotal(upstream.responseHeaders)
-        if (total != null && total > dataSpec.position && opened > 0L) {
+        if (upstream.responseCode == 206 && total != null && total > dataSpec.position && opened > 0L) {
             chunked = true
             baseSpec = dataSpec
             nextPosition = dataSpec.position
@@ -54,7 +55,8 @@ internal class ChunkedHttpDataSource(
         }
         chunked = false
         baseSpec = null
-        return opened
+        upstream.close()
+        return upstream.open(dataSpec)
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
@@ -67,12 +69,15 @@ internal class ChunkedHttpDataSource(
                 val nextSize = minOf(chunkBytes, totalEnd - nextPosition)
                 val nextSpec = baseSpec!!.buildUpon().setPosition(nextPosition).setLength(nextSize).build()
                 val opened = upstream.open(nextSpec)
-                if (opened == C.RESULT_END_OF_INPUT.toLong() || opened == 0L) return C.RESULT_END_OF_INPUT
-                chunkRemaining = if (opened == C.LENGTH_UNSET.toLong()) nextSize else opened
+                if (upstream.responseCode != 206 || parseContentRangeTotal(upstream.responseHeaders) != totalEnd || opened !in 1L..nextSize) {
+                    upstream.close()
+                    throw IOException("Invalid chunk response")
+                }
+                chunkRemaining = opened
             }
             val toRead = minOf(length.toLong(), chunkRemaining).toInt()
             val read = upstream.read(buffer, offset, toRead)
-            if (read == C.RESULT_END_OF_INPUT) return C.RESULT_END_OF_INPUT
+            if (read == C.RESULT_END_OF_INPUT) throw IOException("Truncated chunk response")
             nextPosition += read
             chunkRemaining -= read
             return read
@@ -91,7 +96,7 @@ internal class ChunkedHttpDataSource(
 
     private fun parseContentRangeTotal(headers: Map<String, List<String>>): Long? {
         val header = headers.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
-            ?.value?.firstOrNull() ?: return null
+            ?.value?.singleOrNull() ?: return null
         val slash = header.lastIndexOf('/')
         if (slash == -1) return null
         return header.substring(slash + 1).trim().toLongOrNull()?.takeIf { it > 0L }

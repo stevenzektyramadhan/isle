@@ -16,9 +16,6 @@ import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.*
 
-private const val SEARCH_FORMAT = "%(id)s:::%(title)s:::%(uploader)s:::%(url)s:::%(duration)s"
-private const val METADATA_FORMAT = "%(id)s:::%(title)s:::%(uploader)s:::%(webpage_url)s:::%(duration)s"
-private const val PLAYLIST_FORMAT = "%(id)s:::%(title)s:::%(url)s"
 private const val STREAM_FORMAT = "ba[ext=m4a][protocol^=http]/ba[ext=mp3][protocol^=http]/ba[acodec^=vorbis][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
 
 enum class StreamStrategy(val clients: String) {
@@ -83,7 +80,7 @@ class ExtractorRepository private constructor(
                 // Fall back to yt-dlp search if direct HTTP search fails.
             }
         }
-        return listOfNotNull(run("ytsearch3:$query", listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "--print", SEARCH_FORMAT)).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
+        return listOfNotNull(run("ytsearch3:$query", listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "-j")).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
     }
 
     private suspend fun resolveDirectUrl(url: String): List<TrackItem> {
@@ -96,26 +93,26 @@ class ExtractorRepository private constructor(
                 currentCoroutineContext().ensureActive()
             }
         }
-        return listOfNotNull(run(url, listOf("--no-playlist", "--print", METADATA_FORMAT)).lineSequence().mapNotNull(::parseMetadataLine).firstOrNull())
+        return listOfNotNull(run(url, listOf("--no-playlist", "-j")).lineSequence().mapNotNull { parseMetadataLine(it, "webpage_url") }.firstOrNull())
     }
 
     suspend fun resolveInputs(input: String): List<TrackItem> = timing.measure(Timing.Stage.METADATA) { withContext(Dispatchers.IO) {
         when (val kind = InputClassifier.classify(input)) {
             is InputKind.SearchQuery -> searchFirstTrack(kind.value)
             is InputKind.DirectUrl -> resolveDirectUrl(kind.value)
-            is InputKind.YouTubePlaylist -> run(kind.value, listOf("--flat-playlist", "--playlist-end", "200", "--print", PLAYLIST_FORMAT)).lineSequence().mapNotNull(::parseFlatPlaylistLine).take(200).toList()
+            is InputKind.YouTubePlaylist -> run(kind.value, listOf("--flat-playlist", "--playlist-end", "200", "-j")).lineSequence().mapNotNull(::parseFlatPlaylistLine).take(200).toList()
             is InputKind.SpotifyUrl -> spotify.resolve(kind.value) { query -> searchFirstTrack(query) }
         }.ifEmpty { throw ExtractorError.NoResults }
     } }
 
     suspend fun fetchRelated(anchor: TrackItem): List<TrackItem> = withContext(Dispatchers.IO) {
         val search = "ytsearch50:${anchor.title} ${anchor.artist ?: ""} audio"
-        val searchArgs = listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "--print", SEARCH_FORMAT)
+        val searchArgs = listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "-j")
         val youtube = isYouTubeUrl(anchor.originalUrl)
         val safeId = anchor.id.matches(Regex("[A-Za-z0-9_-]+"))
         val raw = if (youtube && safeId) {
             try {
-                run("https://www.youtube.com/watch?v=${anchor.id}&list=RD${anchor.id}", listOf("--flat-playlist", "-I", "2:50", "--print", SEARCH_FORMAT))
+                run("https://www.youtube.com/watch?v=${anchor.id}&list=RD${anchor.id}", listOf("--flat-playlist", "-I", "2:50", "-j"))
             } catch (_: ExtractorError) { run(search, searchArgs) }
         } else run(search, searchArgs)
         val titles = mutableSetOf(canonicalTitle(anchor.title))

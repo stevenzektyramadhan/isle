@@ -94,4 +94,5 @@ dependencies {
     implementation(libs.datastore.preferences)
     implementation(libs.okhttp)
     testImplementation(libs.junit)
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }
