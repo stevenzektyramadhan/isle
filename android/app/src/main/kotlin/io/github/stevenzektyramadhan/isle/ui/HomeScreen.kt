@@ -75,6 +75,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.model.PlayerState
+import io.github.stevenzektyramadhan.isle.model.PlayerCommand
+import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.PlayerStatus
 import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
 import kotlinx.coroutines.launch
@@ -92,6 +94,8 @@ fun HomeScreen(
     onOpenQueue: () -> Unit,
     updateNotice: @Composable () -> Unit,
     onDismissStatus: () -> Unit,
+    onCommand: (PlayerCommand) -> Unit = {},
+    onPlayTrack: (TrackItem) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -329,6 +333,8 @@ fun HomeScreen(
                         else -> HomeIdleState()
                     }
                 }
+
+                DailyLibrary(state.player, onCommand, onPlayTrack)
             }
 
             if (state.player.currentTrack != null) {
@@ -340,6 +346,69 @@ fun HomeScreen(
                     onOpenPlayer = onOpenPlayer,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyLibrary(
+    state: PlayerState,
+    onCommand: (PlayerCommand) -> Unit,
+    onPlayTrack: (TrackItem) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (state.favorites.isNotEmpty()) {
+            Text(stringResource(R.string.favorites_title), style = MaterialTheme.typography.titleLarge)
+            state.favorites.forEach { track ->
+                LibraryTrackRow(
+                    track = track,
+                    playLabel = stringResource(R.string.library_play),
+                    removeLabel = stringResource(R.string.favorite_remove),
+                    onPlay = { onPlayTrack(track) },
+                    onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+                )
+            }
+        }
+        if (state.listeningHistory.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.history_title), style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = { onCommand(PlayerCommand.ClearListeningHistory) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                    Text(stringResource(R.string.history_clear))
+                }
+            }
+            state.listeningHistory.forEach { track ->
+                LibraryTrackRow(
+                    track = track,
+                    playLabel = stringResource(R.string.library_play),
+                    onPlay = { onPlayTrack(track) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryTrackRow(
+    track: TrackItem,
+    playLabel: String,
+    removeLabel: String? = null,
+    onPlay: () -> Unit,
+    onRemove: (() -> Unit)? = null,
+) {
+    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                track.artist?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+            TextButton(onClick = onPlay, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) { Text(playLabel) }
+            if (onRemove != null && removeLabel != null) {
+                TextButton(onClick = onRemove, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) { Text(removeLabel) }
             }
         }
     }

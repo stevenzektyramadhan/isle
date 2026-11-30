@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
@@ -149,6 +150,28 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                             artist = item.artist,
                             duration = item.durationSecs?.let(::formatPlayerTime) ?: "--:--",
                         )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            IconButton(
+                                onClick = { onCommand(PlayerCommand.MoveQueueItem(index, index - 1)) },
+                                enabled = index > 0,
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
+                                Icon(painterResource(R.drawable.ic_chevron_up), stringResource(R.string.queue_move_up), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(
+                                onClick = { onCommand(PlayerCommand.MoveQueueItem(index, index + 1)) },
+                                enabled = index < state.queue.lastIndex,
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
+                                Icon(painterResource(R.drawable.ic_chevron_down), stringResource(R.string.queue_move_down), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(
+                                onClick = { onCommand(PlayerCommand.RemoveQueueItem(index)) },
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
+                                Icon(painterResource(R.drawable.ic_close), stringResource(R.string.queue_remove), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                         if (index < state.queue.lastIndex) {
                             HorizontalDivider(color = IsleColors.divider)
                         }

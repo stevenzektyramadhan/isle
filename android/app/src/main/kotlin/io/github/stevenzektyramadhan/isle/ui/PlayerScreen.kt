@@ -37,6 +37,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -63,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
+import io.github.stevenzektyramadhan.isle.model.SleepTimerPreset
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 
 @Composable
@@ -151,6 +153,7 @@ fun PlayerScreen(
                         },
                     )
                     PlayerControls(state, onCommand)
+                    PlayerDailyActions(state, onCommand)
                 }
 
                 Column(
@@ -225,6 +228,7 @@ fun PlayerScreen(
                         )
 
                         PlayerControls(state, onCommand)
+                        PlayerDailyActions(state, onCommand)
 
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             AnimatedVisibility(
@@ -246,6 +250,41 @@ fun PlayerScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PlayerDailyActions(state: PlayerState, onCommand: (PlayerCommand) -> Unit) {
+    val track = state.currentTrack ?: return
+    val favorite = state.favorites.any { it.originalUrl == track.originalUrl }
+    val presets = listOf(
+        SleepTimerPreset.MINUTES_15 to R.string.sleep_timer_15,
+        SleepTimerPreset.MINUTES_30 to R.string.sleep_timer_30,
+        SleepTimerPreset.MINUTES_45 to R.string.sleep_timer_45,
+        SleepTimerPreset.MINUTES_60 to R.string.sleep_timer_60,
+        SleepTimerPreset.END_OF_TRACK to R.string.sleep_timer_end_track,
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(
+            onClick = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+        ) {
+            Text(stringResource(if (favorite) R.string.favorite_remove else R.string.favorite_add))
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+            presets.forEach { (preset, label) ->
+                TextButton(
+                    onClick = { onCommand(PlayerCommand.SetSleepTimer(preset)) },
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) { Text(stringResource(label), style = MaterialTheme.typography.labelMedium) }
+            }
+        }
+        if (state.sleepTimer != null) {
+            TextButton(
+                onClick = { onCommand(PlayerCommand.CancelSleepTimer) },
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+            ) { Text(stringResource(R.string.sleep_timer_cancel)) }
         }
     }
 }
