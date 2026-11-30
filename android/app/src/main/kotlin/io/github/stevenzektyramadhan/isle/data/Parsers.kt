@@ -4,18 +4,19 @@ import io.github.stevenzektyramadhan.isle.model.StreamInfo
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import kotlinx.serialization.json.*
 
-fun parseMetadataLine(line: String): TrackItem? {
-    val fields = line.trim().split(":::").map(String::trim)
-    if (fields.size != 5 || fields[0].isEmpty() || fields[1].isEmpty() || fields[3].isEmpty() || fields[3] == "NA") return null
-    val duration = fields[4].toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong()
-    return TrackItem(fields[0], fields[1], fields[2].takeUnless { it.isEmpty() || it == "NA" }, fields[3], duration)
+fun parseMetadataLine(line: String): TrackItem? = parseMetadataLine(line, "url")
+
+fun parseMetadataLine(line: String, urlField: String): TrackItem? {
+    val obj = try { Json.parseToJsonElement(line) as? JsonObject } catch (_: IllegalArgumentException) { null } ?: return null
+    fun text(key: String): String? = (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeUnless { it.isEmpty() || it == "NA" }
+    val id = text("id") ?: return null
+    val title = text("title") ?: return null
+    val url = text(urlField) ?: return null
+    val duration = (obj["duration"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong()
+    return TrackItem(id, title, text("uploader"), url, duration)
 }
 
-fun parseFlatPlaylistLine(line: String): TrackItem? {
-    val fields = line.trim().split(":::").map(String::trim)
-    if (fields.size != 3 || fields[0].isEmpty() || fields[1].isEmpty() || fields[2].isEmpty() || fields[2] == "NA") return null
-    return TrackItem(fields[0], fields[1], null, fields[2], null)
-}
+fun parseFlatPlaylistLine(line: String): TrackItem? = parseMetadataLine(line)?.copy(artist = null, durationSecs = null)
 
 fun parseStreamJson(raw: String): StreamInfo? {
     for (line in raw.lineSequence().map(String::trim).filter { it.startsWith("{") }) {
