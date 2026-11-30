@@ -33,6 +33,8 @@ fun classifyPlayerStatus(message: String): PlayerStatus {
 
 data class TrackItem(val id: String, val title: String, val artist: String?, val originalUrl: String, val durationSecs: Long?)
 data class StreamInfo(val url: String, val userAgent: String?)
+data class SavedSession(val current: TrackItem?, val queue: List<TrackItem>, val positionSecs: Long)
+enum class SleepTimerPreset(val minutes: Long?) { MINUTES_15(15), MINUTES_30(30), MINUTES_45(45), MINUTES_60(60), END_OF_TRACK(null) }
 data class PlayerState(
     val currentTrack: TrackItem? = null,
     val isPlaying: Boolean = false,
@@ -49,6 +51,10 @@ data class PlayerState(
     val durationSecs: Long? = null,
     val preferencesError: String? = null,
     val statusDetail: String? = null,
+    val favorites: List<TrackItem> = emptyList(),
+    val listeningHistory: List<TrackItem> = emptyList(),
+    val sleepTimer: SleepTimerPreset? = null,
+    val sleepTimerDeadlineMillis: Long? = null,
 ) {
     val status: PlayerStatus? get() = statusMessage?.let(::classifyPlayerStatus)
 }
@@ -65,4 +71,10 @@ sealed interface PlayerCommand {
     data object ToggleAutoplay : PlayerCommand
     data class SetVolume(val volume: Float) : PlayerCommand
     data class SeekTo(val seconds: Long) : PlayerCommand
+    data class RemoveQueueItem(val index: Int) : PlayerCommand
+    data class MoveQueueItem(val fromIndex: Int, val toIndex: Int) : PlayerCommand
+    data class ToggleFavorite(val track: TrackItem) : PlayerCommand
+    data object ClearListeningHistory : PlayerCommand
+    data class SetSleepTimer(val preset: SleepTimerPreset) : PlayerCommand
+    data object CancelSleepTimer : PlayerCommand
 }
