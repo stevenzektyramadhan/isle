@@ -107,16 +107,23 @@ internal class OkHttpHttpDataSource private constructor(
             var result: Response
             while (true) {
                 val host = request.url.host.lowercase().trimEnd('.')
-                if (request.url.username.isNotEmpty() || request.url.password.isNotEmpty()) throw IOException("URL credentials not allowed")
+                if (request.url.username.isNotEmpty() || request.url.password.isNotEmpty() ||
+                    host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+                    throw IOException("Unsafe URL host or credentials")
+                }
                 if (host.contains(':') || host.all { it.isDigit() || it == '.' }) dns.lookup(host)
                 result = client.newCall(request).execute()
                 if (result.code !in listOf(301, 302, 303, 307, 308)) break
                 val next = result.header("Location")?.let(request.url::resolve)
+                val code = result.code
                 result.close()
                 if (++redirects > 10 || next == null || (request.url.isHttps && !next.isHttps)) throw IOException("Invalid redirect")
                 val nextBuilder = request.newBuilder().url(next)
                 if (request.url.host != next.host || request.url.port != next.port || request.url.scheme != next.scheme) {
-                    nextBuilder.removeHeader("Authorization").removeHeader("Cookie")
+                    nextBuilder.removeHeader("Authorization").removeHeader("Cookie").removeHeader("Proxy-Authorization")
+                }
+                if ((code == 303 && request.method != "HEAD") || (code in listOf(301, 302) && request.method == "POST")) {
+                    nextBuilder.method("GET", null)
                 }
                 request = nextBuilder.build()
             }
@@ -143,7 +150,7 @@ internal class OkHttpHttpDataSource private constructor(
         val skip = if (executed.code == 200) dataSpec.position else 0L
         var partialLength: Long? = null
         if (executed.code == 206) {
-            val match = executed.header("Content-Range")?.let { RANGE.matchEntire(it) }
+            val match = executed.headers("Content-Range").singleOrNull()?.let { RANGE.matchEntire(it) }
             val start = match?.groupValues?.get(1)?.toLongOrNull()
             val end = match?.groupValues?.get(2)?.toLongOrNull()
             val total = match?.groupValues?.get(3)?.toLongOrNull()

@@ -69,7 +69,7 @@ internal class ChunkedHttpDataSource(
                 val nextSize = minOf(chunkBytes, totalEnd - nextPosition)
                 val nextSpec = baseSpec!!.buildUpon().setPosition(nextPosition).setLength(nextSize).build()
                 val opened = upstream.open(nextSpec)
-                if (upstream.responseCode != 206 || parseContentRangeTotal(upstream.responseHeaders) != totalEnd || opened != nextSize) {
+                if (upstream.responseCode != 206 || parseContentRangeTotal(upstream.responseHeaders) != totalEnd || opened !in 1L..nextSize) {
                     upstream.close()
                     throw IOException("Invalid chunk response")
                 }
@@ -96,7 +96,7 @@ internal class ChunkedHttpDataSource(
 
     private fun parseContentRangeTotal(headers: Map<String, List<String>>): Long? {
         val header = headers.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
-            ?.value?.firstOrNull() ?: return null
+            ?.value?.singleOrNull() ?: return null
         val slash = header.lastIndexOf('/')
         if (slash == -1) return null
         return header.substring(slash + 1).trim().toLongOrNull()?.takeIf { it > 0L }

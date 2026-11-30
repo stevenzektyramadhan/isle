@@ -104,6 +104,32 @@ class MediaTransportTest {
         source.close()
     }
 
+    @Test fun validSubRangeChunksReturnCorrectBytes() {
+        val data = "abcdefghij"
+        val source = source { request ->
+            val match = Regex("bytes=(\\d+)-(\\d+)").matchEntire(request.header("Range")!!)!!
+            val start = match.groupValues[1].toInt()
+            val end = minOf(start + 1, match.groupValues[2].toInt(), data.lastIndex)
+            response(request, 206, data.substring(start, end + 1), "bytes $start-$end/${data.length}")
+        }
+        assertEquals(8, source.open(spec(position = 2)))
+        assertEquals("cdefghij", readAll(source))
+        source.close()
+    }
+
+    @Test fun duplicateContentRangeHeaderIsRejectedAndClosed() {
+        lateinit var result: Response
+        val source = source { request ->
+            response(request, 206, "abcd", "bytes 0-3/10").newBuilder()
+                .addHeader("Content-Range", "bytes 0-3/10")
+                .build()
+                .also { result = it }
+        }
+        try { source.open(spec()); fail("duplicate Content-Range accepted") } catch (_: IOException) { }
+        assertTrue(result.body in closed)
+        source.close()
+    }
+
     @Test fun realConnectionUsesCheckedDns() {
         val upstream = OkHttpHttpDataSource.Factory(OkHttpClient()).createDataSource()
         try { upstream.open(spec("http://localhost/")); fail("localhost connected") } catch (_: IOException) { }
@@ -111,7 +137,7 @@ class MediaTransportTest {
     }
 
     @Test fun privateNumericRedirectsDowngradesAndLoopsAreRejected() {
-        for (location in listOf("https://127.0.0.1/", "https://[::1]/", "http://example.com/", "https://example.com/loop")) {
+        for (location in listOf("https://127.0.0.1/", "https://[::1]/", "https://audio.local/", "http://example.com/", "https://example.com/loop")) {
             val responses = mutableListOf<Response>()
             val source = source { request -> response(request, 302, "", location = location).also(responses::add) }
             try { source.open(spec()); fail("redirect accepted") } catch (_: IOException) { }
@@ -122,6 +148,35 @@ class MediaTransportTest {
         var calls = 0
         val source = source { calls++; response(it, 200, "x") }
         try { source.open(spec("http://127.0.0.1/")); fail("private initial address accepted") } catch (_: IOException) { }
+        try { source.open(spec("http://localhost/")); fail("localhost initial address accepted") } catch (_: IOException) { }
         assertEquals(0, calls)
+    }
+
+    @Test fun crossOriginRedirectStripsSensitiveHeaders() {
+        val seen = mutableListOf<okhttp3.Request>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            seen.add(request)
+            if (request.url.host == "origin.example") {
+                response(request, 302, "", location = "https://cdn.example/audio")
+            } else {
+                response(request, 200, "abcd")
+            }
+        }.build()
+        val upstream = OkHttpHttpDataSource.Factory(client)
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Authorization" to "Bearer secret",
+                    "Cookie" to "sid=1",
+                    "Proxy-Authorization" to "Basic abc",
+                )
+            )
+            .createDataSource()
+        assertEquals(4, upstream.open(spec("https://origin.example/audio")))
+        upstream.close()
+        assertEquals(2, seen.size)
+        assertNull(seen[1].header("Authorization"))
+        assertNull(seen[1].header("Cookie"))
+        assertNull(seen[1].header("Proxy-Authorization"))
     }
 }
