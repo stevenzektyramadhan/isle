@@ -60,6 +60,18 @@ class QueueManager {
 
     fun clearQueue() { upcoming.clear() }
 
+    fun remove(index: Int): Boolean = if (index in upcoming.indices) { upcoming.removeAt(index); true } else false
+    fun move(from: Int, to: Int): Boolean {
+        if (from !in upcoming.indices || to !in upcoming.indices || from == to) return false
+        upcoming.add(to, upcoming.removeAt(from))
+        return true
+    }
+    fun restore(track: TrackItem?, tracks: List<TrackItem>) {
+        upcoming.clear(); upcoming.addAll(tracks); past.clear(); ids.clear(); titles.clear()
+        current = null; anchor = track; autoplayFetched = false; consecutiveErrors = 0
+        track?.let(::activate)
+    }
+
     /** Stop playback without resetting the queue, history or autoplay session. */
     fun stop() { current = null }
 
