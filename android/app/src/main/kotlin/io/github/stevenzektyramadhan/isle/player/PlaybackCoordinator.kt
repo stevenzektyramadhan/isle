@@ -5,6 +5,7 @@ import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
 import io.github.stevenzektyramadhan.isle.data.StreamStrategy
 import io.github.stevenzektyramadhan.isle.data.settings.SettingsStore
+import io.github.stevenzektyramadhan.isle.data.settings.PlayerSettings
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.domain.QueueManager
 import io.github.stevenzektyramadhan.isle.model.*
@@ -28,7 +29,7 @@ internal class PlaybackCoordinator(
     private val output: PlaybackOutput,
     settings: SettingsStore? = null,
     private val timing: Timing = Timing.android,
-    nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     private val queue = QueueManager()
     private val preparation = NextTrackPreparation<ResolvedStream>(nowMillis)
@@ -48,6 +49,9 @@ internal class PlaybackCoordinator(
     private var pendingActivation: Activation? = null
     private var pendingInputGeneration: Long? = null
     private var pendingEndGeneration: Long? = null
+    private var restoredPosition: Long? = null
+    private var timerJob: Job? = null
+    private var historyGeneration = -1L
     private val mutableState = MutableStateFlow(PlayerState())
     val state = mutableState.asStateFlow()
     private val preferences = settings?.let { store ->
@@ -55,10 +59,20 @@ internal class PlaybackCoordinator(
             override fun restoreVolume(volume: Float) = applyVolume(volume)
             override fun restoreAutoplay(enabled: Boolean) = applyAutoplay(enabled)
             override fun preferencesFailed(message: String) { mutableState.update { it.copy(preferencesError = message) } }
+            override fun restoreLibrary(settings: PlayerSettings, session: Boolean, favorites: Boolean, history: Boolean) {
+                if (session) settings.session?.let { saved ->
+                    queue.restore(saved.current, saved.queue)
+                    restoredPosition = saved.positionSecs
+                    mutableState.update { it.copy(elapsedSecs = saved.positionSecs, durationSecs = saved.current?.durationSecs) }
+                    publish(false, persist = false)
+                }
+                mutableState.update { it.copy(favorites = if (favorites) settings.favorites else it.favorites, listeningHistory = if (history) settings.listeningHistory else it.listeningHistory) }
+            }
         })
     }
 
     fun dispatch(command: PlayerCommand) {
+        if (preferences?.afterRestore { dispatch(command) } == true) return
         when (command) {
             is PlayerCommand.SubmitInput -> submit(command.input)
             PlayerCommand.Next -> advance(QueueManager.Origin.Manual)
@@ -94,8 +108,20 @@ internal class PlaybackCoordinator(
                     val seconds = command.seconds.coerceIn(0, duration)
                     output.seekTo(seconds)
                     mutableState.update { it.copy(elapsedSecs = seconds) }
+                    saveSession()
                 }
             }
+            is PlayerCommand.RemoveQueueItem -> if (queue.remove(command.index)) { invalidatePreparation(); publish(state.value.isLoading); prepareNext() }
+            is PlayerCommand.MoveQueueItem -> if (queue.move(command.fromIndex, command.toIndex)) { invalidatePreparation(); publish(state.value.isLoading); prepareNext() }
+            is PlayerCommand.ToggleFavorite -> {
+                val favorites = state.value.favorites.toMutableList()
+                val index = favorites.indexOfFirst { it.originalUrl == command.track.originalUrl }
+                if (index >= 0) favorites.removeAt(index) else favorites.add(command.track)
+                mutableState.update { it.copy(favorites = favorites.toList()) }; preferences?.favorites(favorites.toList())
+            }
+            PlayerCommand.ClearListeningHistory -> { mutableState.update { it.copy(listeningHistory = emptyList()) }; preferences?.history(emptyList()) }
+            is PlayerCommand.SetSleepTimer -> setSleepTimer(command.preset)
+            PlayerCommand.CancelSleepTimer -> cancelSleepTimer()
         }
     }
 
@@ -113,14 +139,18 @@ internal class PlaybackCoordinator(
     fun progress(positionSecs: Long, durationSecs: Long?) {
         if (!acceptsInstalled(installedGeneration)) return
         val duration = durationSecs?.takeIf { it > 0 } ?: state.value.currentTrack?.durationSecs?.takeIf { it > 0 }
-        mutableState.update { it.copy(elapsedSecs = positionSecs.coerceIn(0, duration ?: Long.MAX_VALUE), durationSecs = duration) }
+        if (restoredPosition != null) return
+        val position = positionSecs.coerceIn(0, duration ?: Long.MAX_VALUE)
+        val changed = state.value.elapsedSecs != position
+        mutableState.update { it.copy(elapsedSecs = position, durationSecs = duration) }
+        if (changed) saveSession()
     }
 
     private fun submit(input: String) {
         val interrupted = pendingActivation
         val retained = installedGeneration.takeIf { acceptsInstalled(it) }
         val pendingEnd = pendingEndGeneration
-        val current = invalidate()
+        val current = invalidate(keepRestoredPosition = true)
         pendingActivation = interrupted
         retainedInstalledGeneration = retained
         pendingInputGeneration = current
@@ -137,6 +167,7 @@ internal class PlaybackCoordinator(
                 pendingInputGeneration = null
                 pendingEndGeneration = null
                 val track = queue.acceptInput(tracks) ?: return@launch
+                restoredPosition = null
                 publish(true)
                 activate(track, QueueManager.Origin.Manual, current)
             } catch (error: ExtractorError) {
@@ -203,7 +234,7 @@ internal class PlaybackCoordinator(
         installedGeneration = -1L
         retainedInstalledGeneration = null
         output.stop()
-        mutableState.update { it.copy(elapsedSecs = 0, durationSecs = track.durationSecs?.takeIf { seconds -> seconds > 0 }) }
+        mutableState.update { it.copy(elapsedSecs = restoredPosition ?: 0, durationSecs = track.durationSecs?.takeIf { seconds -> seconds > 0 }) }
         pendingActivation = Activation(track, nextOrigin)
         origin = nextOrigin
         publish(true)
@@ -240,11 +271,20 @@ internal class PlaybackCoordinator(
     }
 
     fun ready(current: Long) {
-        if (acceptsInstalled(current)) queue.activationSucceeded()
+        if (acceptsInstalled(current)) {
+            queue.activationSucceeded()
+            restoredPosition?.let { position -> output.seekTo(position.coerceIn(0, state.value.durationSecs ?: Long.MAX_VALUE)); restoredPosition = null }
+        }
     }
 
     fun ended(current: Long) {
         if (!acceptsInstalled(current)) return
+        if (state.value.sleepTimer == SleepTimerPreset.END_OF_TRACK) {
+            if (pendingInputGeneration != null) {
+                invalidate(); halt(null); restoredPosition = 0
+            } else setPlaying(false)
+            pendingEndGeneration = null; cancelSleepTimer(); output.seekTo(0); mutableState.update { it.copy(elapsedSecs = 0) }; saveSession(); return
+        }
         if (pendingInputGeneration != null) pendingEndGeneration = current
         else if (!state.value.isLoading) {
             installedGeneration = -1L
@@ -298,7 +338,18 @@ internal class PlaybackCoordinator(
         }
     }
 
-    fun playingChanged(playing: Boolean) { mutableState.update { it.copy(isPlaying = playing) }; prepareNext() }
+    fun playingChanged(playing: Boolean) {
+        if (preferences?.afterRestore { playingChanged(playing) } == true) return
+        mutableState.update { it.copy(isPlaying = playing) }
+        if (playing && acceptsInstalled(installedGeneration) && historyGeneration != installedGeneration) {
+            historyGeneration = installedGeneration
+            queue.current?.let { track ->
+                val history = (listOf(track) + state.value.listeningHistory).take(200)
+                mutableState.update { it.copy(listeningHistory = history) }; preferences?.history(history)
+            }
+        }
+        prepareNext()
+    }
     fun playIntentChanged(ready: Boolean) { intentVersion++; playWhenReady = ready }
     fun availability(available: Boolean) { mutableState.update { it.copy(ytdlpAvailable = available, statusMessage = if (available) it.statusMessage else "yt-dlp is unavailable") } }
     fun noteStatus(message: String) { mutableState.update { if (!it.isLoading && it.statusMessage == null) it.copy(statusMessage = message) else it } }
@@ -307,6 +358,12 @@ internal class PlaybackCoordinator(
     private fun setPlaying(ready: Boolean) {
         intentVersion++
         playWhenReady = ready
+        if (ready && restoredPosition != null && installedGeneration < 0 && queue.current != null) {
+            val track = queue.current ?: return
+            val current = invalidate(keepRestoredPosition = true)
+            launchActivation(track, QueueManager.Origin.Manual, current)
+            return
+        }
         if (!ready) output.play(false)
         else if (!state.value.isLoading) {
             val current = generation
@@ -344,15 +401,26 @@ internal class PlaybackCoordinator(
 
     private fun invalidatePreparation() { prefetch?.cancel(); prefetch = null; preparedRadio = null; preparation.invalidate() }
     private fun acceptsInstalled(current: Long) = current >= 0 && current == installedGeneration && (current == generation || current == retainedInstalledGeneration)
-    private fun invalidate(): Long { generation++; retainedInstalledGeneration = null; pendingActivation = null; pendingInputGeneration = null; pendingEndGeneration = null; job?.cancel(); invalidatePreparation(); return generation }
+    private fun invalidate(keepRestoredPosition: Boolean = false): Long { if (!keepRestoredPosition) restoredPosition = null; generation++; retainedInstalledGeneration = null; pendingActivation = null; pendingInputGeneration = null; pendingEndGeneration = null; job?.cancel(); invalidatePreparation(); return generation }
+    private fun setSleepTimer(preset: SleepTimerPreset) {
+        cancelSleepTimer()
+        val deadline = preset.minutes?.let { nowMillis() + it * 60_000 }
+        mutableState.update { it.copy(sleepTimer = preset, sleepTimerDeadlineMillis = deadline) }
+        if (deadline != null) timerJob = scope.launch {
+            delay((deadline - nowMillis()).coerceAtLeast(0)); pendingEndGeneration = null; cancelSleepTimer(); setPlaying(false)
+        }
+    }
+    private fun cancelSleepTimer() { timerJob?.cancel(); timerJob = null; mutableState.update { it.copy(sleepTimer = null, sleepTimerDeadlineMillis = null) } }
+    private fun saveSession() { preferences?.let { if (it.isRestored()) it.session(SavedSession(queue.current, queue.queue, state.value.elapsedSecs)) } }
     private fun safeServiceDetail(error: Throwable): String {
         val causeName = error.cause?.let { it::class.simpleName } ?: error::class.simpleName ?: "err"
         return "service:$causeName"
     }
 
     private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, durationSecs = null) }; publish(false, message, detail) }
-    private fun publish(loading: Boolean, message: String? = null, detail: String? = null) {
+    private fun publish(loading: Boolean, message: String? = null, detail: String? = null, persist: Boolean = true) {
         mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message, statusDetail = detail) }
+        if (persist) saveSession()
     }
-    fun release() { invalidate(); preferences?.close() }
+    fun release() { cancelSleepTimer(); invalidate(); preferences?.close() }
 }
