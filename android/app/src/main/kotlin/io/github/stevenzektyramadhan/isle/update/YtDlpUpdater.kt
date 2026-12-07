@@ -50,6 +50,8 @@ internal fun attemptUpdate(update: () -> Unit): Boolean = try {
     throw error
 } catch (_: Exception) {
     false
+} catch (_: LinkageError) {
+    false
 }
 
 class YtDlpUpdater(context: Context) {
@@ -70,6 +72,8 @@ class YtDlpUpdater(context: Context) {
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
+            null
+        } catch (_: LinkageError) {
             null
         }
     }
@@ -108,6 +112,8 @@ class YtDlpUpdater(context: Context) {
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
+        false
+    } catch (_: LinkageError) {
         false
     }
 }

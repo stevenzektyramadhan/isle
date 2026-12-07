@@ -62,7 +62,13 @@ class ExtractorRepository private constructor(
                         }
                     }
                 }
-            } catch (error: CancellationException) { throw error } catch (_: Exception) { }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                android.util.Log.e("ExtractorRepository", "yt-dlp init failed", error)
+            } catch (error: LinkageError) {
+                android.util.Log.e("ExtractorRepository", "yt-dlp init failed", error)
+            }
         }.also {
             scope.launch {
                 delay(1_500L)

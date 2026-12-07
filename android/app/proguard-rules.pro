@@ -1,17 +1,27 @@
 # NewPipe Extractor & Rhino JS engine
 -keep class org.schabi.newpipe.extractor.** { *; }
 -keep class org.mozilla.javascript.** { *; }
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
+    <fields>;
+}
 -dontwarn org.mozilla.javascript.**
 -dontwarn org.mozilla.classfile.**
 -dontwarn java.lang.invoke.**
 
-# youtubedl-android
+# youtubedl-android & transitive dependencies (Apache Commons Compress ZipExtraField reflection + Jackson)
 -keep class com.yausername.youtubedl_android.** { *; }
+-keep class com.yausername.youtubedl_common.** { *; }
+-keep class org.apache.commons.compress.archivers.zip.** { *; }
+-keep class com.fasterxml.jackson.annotation.** { *; }
+-keep class com.fasterxml.jackson.databind.ObjectMapper { *; }
+-keepclassmembers class * {
+    @com.fasterxml.jackson.annotation.* *;
+}
+-dontwarn com.fasterxml.jackson.databind.**
 
 # kotlinx.serialization
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.SerializationKt
--keep,includedescriptorclasses class com.package.**$$serializer { *; }
 -keepclassmembers class * {
     *** Companion;
 }

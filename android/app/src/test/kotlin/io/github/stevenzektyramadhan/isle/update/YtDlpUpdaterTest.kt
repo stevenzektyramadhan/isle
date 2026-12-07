@@ -29,4 +29,8 @@ class YtDlpUpdaterTest {
         assertTrue(shouldCheck(101, 100, manual = true))
     }
 
+    @Test fun updateLinkageErrorIsReturnedWithoutThrowing() {
+        assertFalse(attemptUpdate { throw ExceptionInInitializerError("r8") })
+    }
+
 }
