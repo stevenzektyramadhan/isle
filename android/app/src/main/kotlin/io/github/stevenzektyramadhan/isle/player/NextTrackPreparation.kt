@@ -3,7 +3,10 @@ package io.github.stevenzektyramadhan.isle.player
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 
 /** Single-thread confined policy. The clock must return monotonic milliseconds. */
-internal class NextTrackPreparation<T : Any>(private val nowMillis: () -> Long) {
+internal class NextTrackPreparation<T : Any>(
+    private val ttlMillis: Long = DEFAULT_TTL_MS,
+    private val nowMillis: () -> Long,
+) {
     class Attempt internal constructor(val track: TrackItem, internal val generation: Long, internal val startedAt: Long)
 
     private sealed class State<out T> {
@@ -46,17 +49,21 @@ internal class NextTrackPreparation<T : Any>(private val nowMillis: () -> Long) 
         state = State.Finished(attempt.track)
     }
 
-    /** Consume a matching value if less than 60 seconds have elapsed since preparation began. */
+    /** Consume a matching value if less than [ttlMillis] have elapsed since preparation began. */
     fun take(track: TrackItem): T? {
         val ready = state as? State.Ready ?: return null
         if (ready.attempt.track != track) return null
         state = State.Finished(track)
         val age = nowMillis() - ready.attempt.startedAt
-        return if (age >= 0 && age < 60_000) ready.value else null
+        return if (age >= 0 && age < ttlMillis) ready.value else null
     }
 
     fun invalidate() {
         generation++
         state = State.Empty
+    }
+
+    companion object {
+        const val DEFAULT_TTL_MS = 15 * 60_000L
     }
 }

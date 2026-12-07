@@ -64,15 +64,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -81,13 +85,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.stevenzektyramadhan.isle.R
+import io.github.stevenzektyramadhan.isle.model.PlaybackPosition
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.model.PlayerStatus
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
 import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 @Composable
@@ -107,10 +115,22 @@ fun HomeScreen(
     onDismissStatus: () -> Unit,
     onCommand: (PlayerCommand) -> Unit = {},
     onPlayTrack: (TrackItem) -> Unit = {},
+    positionFlow: StateFlow<PlaybackPosition> = remember { MutableStateFlow(PlaybackPosition()) },
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val dismissKeyboard = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        Unit
+    }
+    val submitAndHideKeyboard = {
+        dismissKeyboard()
+        onSubmit()
+    }
     val settingsDescription = stringResource(R.string.settings)
     val clearDescription = stringResource(R.string.home_clear)
     val pasteDescription = stringResource(R.string.home_paste)
@@ -156,12 +176,12 @@ fun HomeScreen(
                     top = 12.dp,
                     bottom = if (state.player.currentTrack == null) 28.dp else 116.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
                 item(key = "top-bar") {
                     // Editorial Top Bar
                     Row(
-                        Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        Modifier.fillMaxWidth().padding(bottom = 20.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -184,7 +204,7 @@ fun HomeScreen(
 
                 item(key = "search-bar") {
                     // Recessed Search / Link Input
-                    Column(Modifier.padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(bottom = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = IsleColors.recessed,
@@ -216,7 +236,7 @@ fun HomeScreen(
                                     readOnly = state.isLoading,
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                     keyboardActions = KeyboardActions(
-                                        onSearch = { if (state.input.isNotBlank() && !state.isLoading) onSubmit() },
+                                        onSearch = { if (state.input.isNotBlank() && !state.isLoading) submitAndHideKeyboard() },
                                     ),
                                     decorationBox = { inner ->
                                         Box(contentAlignment = Alignment.CenterStart) {
@@ -274,7 +294,7 @@ fun HomeScreen(
                                 }
                                 val canSubmit = state.input.isNotBlank() && !state.isLoading
                                 Surface(
-                                    onClick = { if (canSubmit) onSubmit() },
+                                    onClick = { if (canSubmit) submitAndHideKeyboard() },
                                     enabled = canSubmit,
                                     modifier = Modifier
                                         .size(44.dp)
@@ -316,24 +336,32 @@ fun HomeScreen(
                 val searchModeActive = searchState.isSearching || searchState.results.isNotEmpty() || searchState.error != null
                 if (searchModeActive) {
                     item(key = "search-results") {
-                        SearchResultsSection(
-                            searchState = searchState,
-                            showArtwork = state.player.showArtwork,
-                            onPlayTrack = { track ->
-                                onPlayTrack(track)
-                                onClearSearch()
-                            },
-                            onPlayNext = { track ->
-                                onCommand(PlayerCommand.PlayNext(track))
-                                showFeedback(resources.getString(R.string.feedback_added_next, track.title))
-                            },
-                            onEnqueue = { track ->
-                                onCommand(PlayerCommand.EnqueueTrack(track))
-                                showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
-                            },
-                            onRetry = onSubmit,
-                            onClose = onClearSearch,
-                        )
+                        Box(Modifier.padding(bottom = 12.dp)) {
+                            SearchResultsSection(
+                                searchState = searchState,
+                                showArtwork = state.player.showArtwork,
+                                onPlayTrack = { track ->
+                                    dismissKeyboard()
+                                    onPlayTrack(track)
+                                    onClearSearch()
+                                },
+                                onPlayNext = { track ->
+                                    dismissKeyboard()
+                                    onCommand(PlayerCommand.PlayNext(track))
+                                    showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                                },
+                                onEnqueue = { track ->
+                                    dismissKeyboard()
+                                    onCommand(PlayerCommand.EnqueueTrack(track))
+                                    showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                                },
+                                onRetry = submitAndHideKeyboard,
+                                onClose = {
+                                    dismissKeyboard()
+                                    onClearSearch()
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -343,6 +371,7 @@ fun HomeScreen(
                             targetState = statusKey,
                             transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(150)) },
                             label = "home-status-state",
+                            modifier = Modifier.padding(bottom = 12.dp),
                         ) { key ->
                             when {
                                 key == "loading" -> {
@@ -400,74 +429,95 @@ fun HomeScreen(
 
                 if (!searchModeActive) {
                     item(key = "section-tabs") {
-                        HomeSectionTabs(
-                            selected = selectedSection,
-                            favoritesCount = favorites.size,
-                            historyCount = listeningHistory.size,
-                            onSelect = { selectedSection = it },
-                        )
+                        Box(Modifier.padding(bottom = 12.dp)) {
+                            HomeSectionTabs(
+                                selected = selectedSection,
+                                favoritesCount = favorites.size,
+                                historyCount = listeningHistory.size,
+                                onSelect = { selectedSection = it },
+                            )
+                        }
                     }
 
                     when (selectedSection) {
                         HomeSection.Session -> item(key = "session-body") {
-                            if (state.player.currentTrack != null) {
-                                HomeActiveSession(
-                                    state = state.player,
-                                    onOpenPlayer = onOpenPlayer,
-                                    onOpenQueue = onOpenQueue,
-                                )
-                            } else {
-                                HomeIdleState()
+                            Box(Modifier.padding(bottom = 12.dp)) {
+                                if (state.player.currentTrack != null) {
+                                    HomeActiveSession(
+                                        state = state.player,
+                                        onOpenPlayer = onOpenPlayer,
+                                        onOpenQueue = onOpenQueue,
+                                    )
+                                } else {
+                                    HomeIdleState()
+                                }
                             }
                         }
 
                         HomeSection.Favorites -> {
                             if (favorites.isEmpty()) {
                                 item(key = "favorites-empty") {
-                                    LibraryEmptyState(
-                                        icon = R.drawable.ic_favorite_border,
-                                        title = stringResource(R.string.favorites_empty_title),
-                                        message = stringResource(R.string.favorites_empty_message),
-                                    )
+                                    Box(Modifier.padding(bottom = 12.dp)) {
+                                        LibraryEmptyState(
+                                            icon = R.drawable.ic_favorite_border,
+                                            title = stringResource(R.string.favorites_empty_title),
+                                            message = stringResource(R.string.favorites_empty_message),
+                                        )
+                                    }
                                 }
                             } else {
                                 item(key = "favorites-header") {
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
                                         Text(stringResource(R.string.favorites_title), style = MaterialTheme.typography.titleLarge)
                                         TextButton(onClick = { onCommand(PlayerCommand.PlayFavorites(0)) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
                                             Text(stringResource(R.string.favorites_play_all))
                                         }
                                     }
                                 }
-                                item(key = "favorites-card") {
+                                itemsIndexed(
+                                    items = favorites,
+                                    key = { _, track -> "fav:${track.originalUrl}" },
+                                ) { index, track ->
+                                    val isFirst = index == 0
+                                    val isLast = index == favorites.lastIndex
+                                    val shape = groupedCardRowShape(isFirst, isLast)
                                     Surface(
-                                        shape = MaterialTheme.shapes.large,
+                                        shape = shape,
                                         color = MaterialTheme.colorScheme.surfaceContainer,
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(if (isLast) Modifier.padding(bottom = 12.dp) else Modifier),
                                     ) {
-                                        Column(Modifier.padding(vertical = 4.dp)) {
-                                            favorites.forEachIndexed { index, track ->
-                                                LibraryTrackRow(
-                                                    track = track,
-                                                    showArtwork = state.player.showArtwork,
-                                                    removeLabel = stringResource(R.string.favorite_remove),
-                                                    onPlay = { onCommand(PlayerCommand.PlayFavorites(index)) },
-                                                    onPlayNext = {
-                                                        onCommand(PlayerCommand.PlayNext(track))
-                                                        showFeedback(resources.getString(R.string.feedback_added_next, track.title))
-                                                    },
-                                                    onEnqueue = {
-                                                        onCommand(PlayerCommand.EnqueueTrack(track))
-                                                        showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
-                                                    },
-                                                    onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+                                        Column(
+                                            Modifier.padding(
+                                                top = if (isFirst) 4.dp else 0.dp,
+                                                bottom = if (isLast) 4.dp else 0.dp,
+                                            ),
+                                        ) {
+                                            LibraryTrackRow(
+                                                track = track,
+                                                showArtwork = state.player.showArtwork,
+                                                removeLabel = stringResource(R.string.favorite_remove),
+                                                onPlay = { onCommand(PlayerCommand.PlayFavorites(index)) },
+                                                onPlayNext = {
+                                                    onCommand(PlayerCommand.PlayNext(track))
+                                                    showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                                                },
+                                                onEnqueue = {
+                                                    onCommand(PlayerCommand.EnqueueTrack(track))
+                                                    showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                                                },
+                                                onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+                                            )
+                                            if (!isLast) {
+                                                HorizontalDivider(
+                                                    color = IsleColors.divider,
+                                                    modifier = Modifier.padding(horizontal = 12.dp),
                                                 )
-                                                if (index < favorites.lastIndex) {
-                                                    HorizontalDivider(
-                                                        color = IsleColors.divider,
-                                                        modifier = Modifier.padding(horizontal = 12.dp),
-                                                    )
-                                                }
                                             }
                                         }
                                     }
@@ -478,16 +528,18 @@ fun HomeScreen(
                         HomeSection.History -> {
                             if (listeningHistory.isEmpty()) {
                                 item(key = "history-empty") {
-                                    LibraryEmptyState(
-                                        icon = R.drawable.ic_music_note,
-                                        title = stringResource(R.string.history_empty_title),
-                                        message = stringResource(R.string.history_empty_message),
-                                    )
+                                    Box(Modifier.padding(bottom = 12.dp)) {
+                                        LibraryEmptyState(
+                                            icon = R.drawable.ic_music_note,
+                                            title = stringResource(R.string.history_empty_title),
+                                            message = stringResource(R.string.history_empty_message),
+                                        )
+                                    }
                                 }
                             } else {
                                 item(key = "history-header") {
                                     Row(
-                                        Modifier.fillMaxWidth(),
+                                        Modifier.fillMaxWidth().padding(bottom = 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
@@ -497,33 +549,44 @@ fun HomeScreen(
                                         }
                                     }
                                 }
-                                item(key = "history-card") {
+                                itemsIndexed(
+                                    items = listeningHistory,
+                                    key = { _, track -> "hist:${track.originalUrl}" },
+                                ) { index, track ->
+                                    val isFirst = index == 0
+                                    val isLast = index == listeningHistory.lastIndex
+                                    val shape = groupedCardRowShape(isFirst, isLast)
                                     Surface(
-                                        shape = MaterialTheme.shapes.large,
+                                        shape = shape,
                                         color = MaterialTheme.colorScheme.surfaceContainer,
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .then(if (isLast) Modifier.padding(bottom = 12.dp) else Modifier),
                                     ) {
-                                        Column(Modifier.padding(vertical = 4.dp)) {
-                                            listeningHistory.forEachIndexed { index, track ->
-                                                LibraryTrackRow(
-                                                    track = track,
-                                                    showArtwork = state.player.showArtwork,
-                                                    onPlay = { onPlayTrack(track) },
-                                                    onPlayNext = {
-                                                        onCommand(PlayerCommand.PlayNext(track))
-                                                        showFeedback(resources.getString(R.string.feedback_added_next, track.title))
-                                                    },
-                                                    onEnqueue = {
-                                                        onCommand(PlayerCommand.EnqueueTrack(track))
-                                                        showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
-                                                    },
+                                        Column(
+                                            Modifier.padding(
+                                                top = if (isFirst) 4.dp else 0.dp,
+                                                bottom = if (isLast) 4.dp else 0.dp,
+                                            ),
+                                        ) {
+                                            LibraryTrackRow(
+                                                track = track,
+                                                showArtwork = state.player.showArtwork,
+                                                onPlay = { onPlayTrack(track) },
+                                                onPlayNext = {
+                                                    onCommand(PlayerCommand.PlayNext(track))
+                                                    showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                                                },
+                                                onEnqueue = {
+                                                    onCommand(PlayerCommand.EnqueueTrack(track))
+                                                    showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                                                },
+                                            )
+                                            if (!isLast) {
+                                                HorizontalDivider(
+                                                    color = IsleColors.divider,
+                                                    modifier = Modifier.padding(horizontal = 12.dp),
                                                 )
-                                                if (index < listeningHistory.lastIndex) {
-                                                    HorizontalDivider(
-                                                        color = IsleColors.divider,
-                                                        modifier = Modifier.padding(horizontal = 12.dp),
-                                                    )
-                                                }
                                             }
                                         }
                                     }
@@ -553,6 +616,7 @@ fun HomeScreen(
             if (state.player.currentTrack != null) {
                 MiniPlayer(
                     state = state.player,
+                    positionFlow = positionFlow,
                     onTogglePlayback = onTogglePlayback,
                     onNext = onNext,
                     onPrevious = onPrevious,
@@ -562,6 +626,13 @@ fun HomeScreen(
             }
         }
     }
+}
+
+private fun groupedCardRowShape(isFirst: Boolean, isLast: Boolean) = when {
+    isFirst && isLast -> RoundedCornerShape(22.dp)
+    isFirst -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+    isLast -> RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
+    else -> RectangleShape
 }
 
 private enum class HomeSection { Session, Favorites, History }
@@ -1089,6 +1160,7 @@ private fun HomeActiveSession(
 @Composable
 private fun MiniPlayer(
     state: PlayerState,
+    positionFlow: StateFlow<PlaybackPosition>,
     onTogglePlayback: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
@@ -1097,7 +1169,6 @@ private fun MiniPlayer(
 ) {
     val nextDescription = stringResource(R.string.home_next_track)
     val track = state.currentTrack ?: return
-    val duration = state.durationSecs?.takeIf { it > 0 }
     val density = LocalDensity.current
     val swipeThresholdPx = with(density) { 64.dp.toPx() }
     val offsetX = remember { Animatable(0f) }
@@ -1106,9 +1177,18 @@ private fun MiniPlayer(
     val currentOnNext by rememberUpdatedState(onNext)
     val currentOnPrevious by rememberUpdatedState(onPrevious)
 
+    val scrimBrush = Brush.verticalGradient(
+        colors = listOf(
+            Color.Transparent,
+            MaterialTheme.colorScheme.background.copy(alpha = 0.92f),
+            MaterialTheme.colorScheme.background,
+        ),
+    )
+
     Box(
         modifier
             .fillMaxWidth()
+            .background(scrimBrush)
             .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
@@ -1210,23 +1290,31 @@ private fun MiniPlayer(
                     }
                 }
 
-                if (duration != null) {
-                    val progress = (state.elapsedSecs.toFloat() / duration).coerceIn(0f, 1f)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.5.dp)
-                            .background(IsleColors.sliderInactiveTrack),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(progress)
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary),
-                        )
-                    }
-                }
+                MiniPlayerProgressBar(positionFlow = positionFlow, fallbackDurationSecs = track.durationSecs)
             }
         }
+    }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(
+    positionFlow: StateFlow<PlaybackPosition>,
+    fallbackDurationSecs: Long?,
+) {
+    val position by positionFlow.collectAsStateWithLifecycle()
+    val duration = (position.durationSecs ?: fallbackDurationSecs)?.takeIf { it > 0 } ?: return
+    val progress = (position.elapsedSecs.toFloat() / duration).coerceIn(0f, 1f)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .background(IsleColors.sliderInactiveTrack),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(progress)
+                .fillMaxHeight()
+                .background(MaterialTheme.colorScheme.primary),
+        )
     }
 }

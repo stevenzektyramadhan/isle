@@ -21,13 +21,12 @@ import com.google.common.util.concurrent.ListenableFuture
 import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ExtractorRepository
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
-import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
+import io.github.stevenzektyramadhan.isle.data.extractor.SharedHttpClient
 import io.github.stevenzektyramadhan.isle.data.extractor.UnsafeSpotifyAddress
 import io.github.stevenzektyramadhan.isle.data.settings.DataStoreSettings
 import io.github.stevenzektyramadhan.isle.model.*
 import java.io.InterruptedIOException
 import java.net.ConnectException
-import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -65,11 +64,7 @@ class PlayerEngine internal constructor(private val context: Context) {
     private var readyStarted: Long? = null
     private var progressJob: Job? = null
     private val recovery = PlaybackRecovery()
-    private val streamClient = OkHttpClient.Builder()
-        .dns(SpotifyDns())
-        .proxy(Proxy.NO_PROXY)
-        .followRedirects(false)
-        .followSslRedirects(false)
+    private val streamClient = SharedHttpClient.newBuilder()
         .retryOnConnectionFailure(true)
         .fastFallback(true)
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -89,6 +84,7 @@ class PlayerEngine internal constructor(private val context: Context) {
         override fun setVolume(volume: Float) { player.volume = volume }
     }, settings = DataStoreSettings(context))
     val state: StateFlow<PlayerState> = coordinator.state
+    val position: StateFlow<PlaybackPosition> = coordinator.position
     fun noteStatus(message: String) {
         check(Looper.myLooper() == Looper.getMainLooper())
         coordinator.noteStatus(message)

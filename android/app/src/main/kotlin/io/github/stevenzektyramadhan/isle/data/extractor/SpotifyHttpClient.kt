@@ -39,8 +39,8 @@ internal class SpotifyDns(private val resolve: (String) -> List<InetAddress> = {
 }
 
 internal class SpotifyHttpClient(
-    private val dns: SpotifyDns = SpotifyDns(),
-    builder: OkHttpClient.Builder = OkHttpClient.Builder(),
+    private val dns: SpotifyDns = SharedHttpClient.dns,
+    builder: OkHttpClient.Builder = SharedHttpClient.newBuilder(),
 ) {
     private val client = builder
         .dns(dns)

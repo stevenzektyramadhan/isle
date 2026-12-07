@@ -8,6 +8,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
+import io.github.stevenzektyramadhan.isle.data.extractor.SharedHttpClient
 import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
 import java.io.IOException
 import java.io.InputStream
@@ -25,16 +26,22 @@ import okhttp3.Response
  */
 @UnstableApi
 internal class OkHttpHttpDataSource private constructor(
-    client: OkHttpClient,
+    private val client: OkHttpClient,
+    private val dns: SpotifyDns,
     private val userAgent: String?,
     private val defaultRequestProperties: HttpDataSource.RequestProperties?,
 ) : BaseDataSource(true), HttpDataSource {
-    private val dns = SpotifyDns()
-    private val client = client.newBuilder().dns(dns).proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
 
     class Factory(
-        private val client: OkHttpClient,
+        client: OkHttpClient,
     ) : HttpDataSource.Factory {
+        private val dns = SharedHttpClient.dns
+        private val hardenedClient = client.newBuilder()
+            .dns(dns)
+            .proxy(Proxy.NO_PROXY)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
         private val defaultRequestProperties = HttpDataSource.RequestProperties()
         private var userAgent: String? = null
 
@@ -49,7 +56,7 @@ internal class OkHttpHttpDataSource private constructor(
         }
 
         override fun createDataSource(): HttpDataSource =
-            OkHttpHttpDataSource(client, userAgent, defaultRequestProperties)
+            OkHttpHttpDataSource(hardenedClient, dns, userAgent, defaultRequestProperties)
     }
 
     private val requestProperties = HttpDataSource.RequestProperties()

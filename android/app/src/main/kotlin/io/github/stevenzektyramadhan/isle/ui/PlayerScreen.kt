@@ -89,15 +89,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.data.LyricsFetchResult
 import io.github.stevenzektyramadhan.isle.data.LyricsStore
+import io.github.stevenzektyramadhan.isle.model.PlaybackPosition
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.model.RepeatMode
 import io.github.stevenzektyramadhan.isle.model.SleepTimerPreset
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 fun PlayerScreen(
@@ -106,17 +110,13 @@ fun PlayerScreen(
     onClose: () -> Unit,
     onOpenQueue: () -> Unit,
     modifier: Modifier = Modifier,
+    positionFlow: StateFlow<PlaybackPosition> = remember { MutableStateFlow(PlaybackPosition()) },
 ) {
     val track = state.currentTrack ?: return
     val favorite = state.favorites.any { it.originalUrl == track.originalUrl }
     val configuration = LocalConfiguration.current
     val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val needsCompactScroll = landscape || configuration.screenHeightDp < 580 || configuration.fontScale >= 1.5f
-
-    // Safe seek: local drag state, only send SeekTo on finish
-    val duration = state.durationSecs?.takeIf { it > 0 }
-    var dragValue by remember { mutableStateOf<Float?>(null) }
-    val seekProgress = dragValue ?: if (duration != null) (state.elapsedSecs.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
     var volumeExpanded by rememberSaveable { mutableStateOf(false) }
     var timerSheetOpen by rememberSaveable { mutableStateOf(false) }
@@ -183,7 +183,7 @@ fun PlayerScreen(
                         if (showLyrics) {
                             LyricsPanel(
                                 track = track,
-                                elapsedMillis = state.elapsedMillis,
+                                positionFlow = positionFlow,
                                 isPlaying = state.isPlaying,
                                 onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
                                 modifier = Modifier
@@ -202,14 +202,9 @@ fun PlayerScreen(
                     }
                     PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
                     PlayerSeekRow(
-                        seekProgress = seekProgress,
-                        duration = duration,
-                        state = state,
-                        onValueChange = { dragValue = it },
-                        onFinished = {
-                            dragValue?.let { v -> if (duration != null) onCommand(PlayerCommand.SeekTo((v * duration).toLong())) }
-                            dragValue = null
-                        },
+                        positionFlow = positionFlow,
+                        fallbackDurationSecs = track.durationSecs,
+                        onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
                     )
                     PlayerControls(state, onCommand)
                 }
@@ -279,7 +274,7 @@ fun PlayerScreen(
                             if (showLyrics) {
                                 LyricsPanel(
                                     track = track,
-                                    elapsedMillis = state.elapsedMillis,
+                                    positionFlow = positionFlow,
                                     isPlaying = state.isPlaying,
                                     onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
                                     modifier = if (needsCompactScroll) {
@@ -310,14 +305,9 @@ fun PlayerScreen(
                         PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
 
                         PlayerSeekRow(
-                            seekProgress = seekProgress,
-                            duration = duration,
-                            state = state,
-                            onValueChange = { dragValue = it },
-                            onFinished = {
-                                dragValue?.let { v -> if (duration != null) onCommand(PlayerCommand.SeekTo((v * duration).toLong())) }
-                                dragValue = null
-                            },
+                            positionFlow = positionFlow,
+                            fallbackDurationSecs = track.durationSecs,
+                            onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
                         )
 
                         PlayerControls(state, onCommand)
@@ -549,24 +539,29 @@ private fun PlayerTrackInfo(track: TrackItem, favorite: Boolean, onToggleFavorit
 
 @Composable
 private fun PlayerSeekRow(
-    seekProgress: Float,
-    duration: Long?,
-    state: PlayerState,
-    onValueChange: (Float) -> Unit,
-    onFinished: () -> Unit,
+    positionFlow: StateFlow<PlaybackPosition>,
+    fallbackDurationSecs: Long?,
+    onSeekTo: (Long) -> Unit,
 ) {
+    val position by positionFlow.collectAsStateWithLifecycle()
+    val duration = (position.durationSecs ?: fallbackDurationSecs)?.takeIf { it > 0 }
+    var dragValue by remember { mutableStateOf<Float?>(null) }
+    val seekProgress = dragValue ?: if (duration != null) (position.elapsedSecs.toFloat() / duration).coerceIn(0f, 1f) else 0f
     val seekDesc = stringResource(R.string.player_seek)
-    val elapsedSecs = if (duration != null) (seekProgress * duration).toLong() else state.elapsedSecs
+    val elapsedSecs = if (duration != null) (seekProgress * duration).toLong() else position.elapsedSecs
     val elapsed = formatPlayerTime(elapsedSecs)
     val total = duration?.let(::formatPlayerTime) ?: "--:--"
     Column(Modifier.fillMaxWidth()) {
         IsleSlider(
             value = seekProgress,
-            onValueChange = onValueChange,
+            onValueChange = { dragValue = it },
             enabled = duration != null,
             semanticsName = seekDesc,
             stateDescription = "$elapsed / $total",
-            onValueChangeFinished = onFinished,
+            onValueChangeFinished = {
+                dragValue?.let { v -> if (duration != null) onSeekTo((v * duration).toLong()) }
+                dragValue = null
+            },
             modifier = Modifier.fillMaxWidth(),
         )
         Row(
@@ -674,7 +669,9 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
 @Composable
 private fun PlayerVolumePanel(state: PlayerState, onCommand: (PlayerCommand) -> Unit) {
     val volumeDesc = stringResource(R.string.volume)
-    val percent = "${(state.volume.coerceIn(0f, 1f) * 100).toInt()}%"
+    var draggingVolume by remember { mutableStateOf<Float?>(null) }
+    val displayedVolume = (draggingVolume ?: state.volume).coerceIn(0f, 1f)
+    val percent = "${(displayedVolume * 100).toInt()}%"
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -694,11 +691,18 @@ private fun PlayerVolumePanel(state: PlayerState, onCommand: (PlayerCommand) -> 
                 modifier = Modifier.size(18.dp),
             )
             IsleSlider(
-                value = state.volume.coerceIn(0f, 1f),
-                onValueChange = { onCommand(PlayerCommand.SetVolume(it)) },
+                value = displayedVolume,
+                onValueChange = {
+                    draggingVolume = it
+                    onCommand(PlayerCommand.SetVolume(it, persist = false))
+                },
                 semanticsName = volumeDesc,
                 stateDescription = percent,
-                onValueChangeFinished = {},
+                onValueChangeFinished = {
+                    val finalVolume = draggingVolume ?: state.volume
+                    draggingVolume = null
+                    onCommand(PlayerCommand.SetVolume(finalVolume, persist = true))
+                },
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -931,11 +935,13 @@ private fun PlayerQueueTrigger(queueSize: Int, onOpenQueue: () -> Unit, modifier
 @Composable
 private fun LyricsPanel(
     track: TrackItem,
-    elapsedMillis: Long,
+    positionFlow: StateFlow<PlaybackPosition>,
     isPlaying: Boolean,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val position by positionFlow.collectAsStateWithLifecycle()
+    val elapsedMillis = position.elapsedMillis
     val haptics = LocalHapticFeedback.current
     var retryNonce by remember { mutableIntStateOf(0) }
     var result by remember(track.originalUrl, retryNonce) { mutableStateOf<LyricsFetchResult?>(null) }

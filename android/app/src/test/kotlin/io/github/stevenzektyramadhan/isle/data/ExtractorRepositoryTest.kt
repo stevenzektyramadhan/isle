@@ -303,4 +303,89 @@ broken
         val found = repository.searchTracks("lofi", limit = 5)
         assertEquals(listOf("1", "2"), found.map { it.id })
     }
+
+    @Test fun youtubePlaylistPrefersNewPipeAndFallsBackToYtDlp() = runBlocking {
+        val nativeTracks = listOf(
+            TrackItem("one", "First", "Artist", "https://www.youtube.com/watch?v=one", 120),
+            TrackItem("two", "Second", "Artist", "https://www.youtube.com/watch?v=two", 180),
+        )
+        var ytDlpCalls = 0
+        val fastRepo = ExtractorRepository(newPipePlaylist = { _, _ -> nativeTracks }) { _, _ ->
+            ytDlpCalls++
+            ""
+        }
+        assertEquals(nativeTracks, fastRepo.resolveInputs("https://www.youtube.com/playlist?list=abc"))
+        assertEquals(0, ytDlpCalls)
+
+        val fallbackRepo = ExtractorRepository(newPipePlaylist = { _, _ -> throw IllegalStateException("playlist failed") }) { _, _ ->
+            ytDlpCalls++
+            """{"id":"three","title":"Third","url":"https://youtube.com/watch?v=three"}"""
+        }
+        assertEquals(listOf("three"), fallbackRepo.resolveInputs("https://www.youtube.com/playlist?list=abc").map { it.id })
+        assertEquals(1, ytDlpCalls)
+    }
+
+    @Test fun relatedTracksPreferNewPipeWithDeduplicationAndFallBackToYtDlp() = runBlocking {
+        var ytDlpCalls = 0
+        val fastRepo = ExtractorRepository(newPipeRelated = {
+            listOf(
+                anchor,
+                TrackItem("dupTitle", "Song (Lyric Video)", "Artist", "https://www.youtube.com/watch?v=dupTitle", 100),
+                TrackItem("rel1", "Next Song", "Artist", "https://www.youtube.com/watch?v=rel1", 200),
+                TrackItem("rel1", "Next Song Duplicate Id", "Artist", "https://www.youtube.com/watch?v=rel1", 200),
+                TrackItem("rel2", "Next Song (Official)", "Artist", "https://www.youtube.com/watch?v=rel2", 210),
+            )
+        }) { _, _ -> ytDlpCalls++; "" }
+        assertEquals(listOf("rel1"), fastRepo.fetchRelated(anchor).map { it.id })
+        assertEquals(0, ytDlpCalls)
+
+        val fallbackRepo = ExtractorRepository(newPipeRelated = { throw IllegalStateException("related failed") }) { _, _ ->
+            ytDlpCalls++
+            """{"id":"fb1","title":"Fallback Related","url":"https://www.youtube.com/watch?v=fb1"}"""
+        }
+        assertEquals(listOf("fb1"), fallbackRepo.fetchRelated(anchor).map { it.id })
+        assertEquals(1, ytDlpCalls)
+    }
+
+    @Test fun ytSearchTargetResolvesViaYouTubeSearchAndNewPipeBeforeYtDlpFallback() = runBlocking {
+        val searchTrack = TrackItem("dQw4w9WgXcQ", "Song", "Artist", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", 210)
+        var ytDlpCalls = 0
+        val fastRepo = ExtractorRepository(
+            newPipe = { url ->
+                assertEquals(searchTrack.originalUrl, url)
+                StreamInfo("https://8.8.8.8/newpipe-spotify", null)
+            },
+            searchFirstForStream = { query ->
+                assertEquals("Song Artist Official Audio", query)
+                searchTrack
+            },
+        ) { _, _ -> ytDlpCalls++; "" }
+
+        val resolved = fastRepo.resolveStream(TrackItem("sp1", "Song", "Artist", "ytsearch1:Song Artist Official Audio", 210))
+        assertEquals(StreamStrategy.NEWPIPE, resolved.strategy)
+        assertEquals("https://8.8.8.8/newpipe-spotify", resolved.stream.url)
+        assertEquals(0, ytDlpCalls)
+
+        val fallbackRepo = ExtractorRepository(
+            newPipe = { throw IllegalStateException("newpipe failed") },
+            searchFirstForStream = { searchTrack },
+        ) { _, _ ->
+            ytDlpCalls++
+            """{"url":"https://8.8.8.8/ytdlp-spotify"}"""
+        }
+        val fallback = fallbackRepo.resolveStream(TrackItem("sp1", "Song", "Artist", "ytsearch1:Song Artist Official Audio", 210))
+        assertEquals(StreamStrategy.ANDROID_WEB, fallback.strategy)
+        assertEquals("https://8.8.8.8/ytdlp-spotify", fallback.stream.url)
+        assertEquals(1, ytDlpCalls)
+    }
+
+    @Test fun relatedTracksSkipLongCompilationsUnlessNoShortTracksExist() = runBlocking {
+        val longTrack = TrackItem("long1", "1 Hour Mix", "DJ", "https://www.youtube.com/watch?v=long1", 3600)
+        val shortTrack = TrackItem("short1", "Single Song", "Artist", "https://www.youtube.com/watch?v=short1", 210)
+        val mixedRepo = ExtractorRepository(newPipeRelated = { listOf(longTrack, shortTrack) }) { _, _ -> "" }
+        assertEquals(listOf("short1"), mixedRepo.fetchRelated(anchor).map { it.id })
+
+        val longOnlyRepo = ExtractorRepository(newPipeRelated = { listOf(longTrack) }) { _, _ -> "" }
+        assertEquals(listOf("long1"), longOnlyRepo.fetchRelated(anchor).map { it.id })
+    }
 }

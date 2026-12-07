@@ -25,6 +25,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -34,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -153,10 +155,11 @@ class MainActivity : ComponentActivity() {
                         onOpenPlayer = { playerOpen = true },
                         onOpenQueue = { queueOpen = true },
                         onOpenSettings = { settingsOpen = true },
-                        updateNotice = { AppUpdateNotice(appUpdate, this@MainActivity, Modifier.fillMaxWidth()) },
+                        updateNotice = { AppUpdateNotice(appUpdate, this@MainActivity, Modifier.fillMaxWidth().padding(bottom = 12.dp)) },
                         onDismissStatus = { dismissedStatusKey = statusKey },
                         onCommand = playerViewModel::dispatch,
                         onPlayTrack = { track -> playerViewModel.dispatch(PlayerCommand.PlayTrack(track)) },
+                        positionFlow = playerViewModel.position,
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
@@ -173,6 +176,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         PlayerScreen(
                             state = playerState,
+                            positionFlow = playerViewModel.position,
                             onCommand = playerViewModel::dispatch,
                             onClose = { playerOpen = false },
                             onOpenQueue = { queueOpen = true },
@@ -237,6 +241,7 @@ data class SearchUiState(
 
 class PlayerViewModel(private val engine: PlayerEngine) : ViewModel() {
     val state = engine.state
+    val position = engine.position
     private val mutableSearchState = MutableStateFlow(SearchUiState())
     val searchState: StateFlow<SearchUiState> = mutableSearchState.asStateFlow()
     private var searchJob: Job? = null

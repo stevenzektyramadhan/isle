@@ -28,18 +28,18 @@ class NextTrackPreparationTest {
         assertNull(policy.take(track))
     }
 
-    @Test fun freshnessIsMeasuredFromStartAndExpiresAtSixtySeconds() {
+    @Test fun freshnessIsMeasuredFromStartAndExpiresAtTtl() {
         val attempt = policy.prepare(track, true)!!
         now = 50_000
         policy.complete(attempt, "stream")
-        now = 59_999
+        now = NextTrackPreparation.DEFAULT_TTL_MS - 1
         assertEquals("stream", policy.take(track))
 
         policy.invalidate()
         now = 100_000
         val next = policy.prepare(track, true)!!
         policy.complete(next, "expired")
-        now = 160_000
+        now = 100_000 + NextTrackPreparation.DEFAULT_TTL_MS
         assertNull(policy.take(track))
     }
 

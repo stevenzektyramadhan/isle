@@ -18,6 +18,7 @@ import kotlinx.coroutines.*
 
 private const val STREAM_FORMAT = "ba[ext=m4a][protocol^=http]/ba[ext=mp3][protocol^=http]/ba[acodec^=vorbis][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
 private const val DATA_SAVER_STREAM_FORMAT = "ba[abr<=80][protocol^=http]/wa[protocol^=http]/ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
+private const val MAX_AUTOPLAY_DURATION_SECS = 12 * 60L
 
 enum class StreamStrategy(val clients: String) {
     NEWPIPE(""),
@@ -37,35 +38,70 @@ class ExtractorRepository private constructor(
     private val spotify: SpotifyResolver = SpotifyResolver(),
     private val newPipe: suspend (String, AudioQuality) -> StreamInfo? = { url, quality -> NewPipeResolver.resolve(url, quality) },
     private val newPipeTrack: suspend (String) -> TrackItem? = NewPipeResolver::resolveTrack,
+    private val newPipePlaylist: suspend (String, Int) -> List<TrackItem>? = { url, limit -> NewPipeResolver.resolvePlaylist(url, limit) },
+    private val newPipeRelated: suspend (String) -> List<TrackItem>? = { url -> NewPipeResolver.fetchRelated(url) },
+    private val searchFirstForStream: suspend (String) -> TrackItem? = { query -> YouTubeSearch.searchFirst(query) },
+    private val onInitRequested: (() -> Unit)? = null,
 ) {
-    private constructor(context: Context, scope: CoroutineScope, available: BooleanArray) : this(scope.async<Unit>(Dispatchers.IO) {
-        try {
-            YtDlpExecutionGate.withUpdate { YoutubeDL.init(context.applicationContext) }
-            available[0] = true
-            YtDlpExecutionGate.enableManualUpdates()
-            scope.launch(Dispatchers.IO) {
-                if (!YtDlpUpdater(context).check()) {
-                    scope.launch(Dispatchers.Main.immediate) {
-                        (context.applicationContext as IsleApp).playerEngine.noteStatus("yt-dlp update failed")
+    private constructor(
+        context: Context,
+        scope: CoroutineScope,
+        available: BooleanArray,
+        initTrigger: CompletableDeferred<Unit>,
+    ) : this(
+        ready = scope.async<Unit>(Dispatchers.IO) {
+            try {
+                initTrigger.await()
+                YtDlpExecutionGate.withUpdate { YoutubeDL.init(context.applicationContext) }
+                available[0] = true
+                YtDlpExecutionGate.enableManualUpdates()
+                scope.launch(Dispatchers.IO) {
+                    if (!YtDlpUpdater(context).check()) {
+                        scope.launch(Dispatchers.Main.immediate) {
+                            (context.applicationContext as IsleApp).playerEngine.noteStatus("yt-dlp update failed")
+                        }
                     }
                 }
+            } catch (error: CancellationException) { throw error } catch (_: Exception) { }
+        }.also {
+            scope.launch {
+                delay(1_500L)
+                initTrigger.complete(Unit)
             }
-        } catch (error: CancellationException) { throw error } catch (_: Exception) { }
-    }, { available[0] }, null, Timing.android)
+        },
+        availability = { available[0] },
+        invocation = null,
+        timing = Timing.android,
+        onInitRequested = { initTrigger.complete(Unit) },
+    )
 
     @Volatile
     var lastStreamDiagnostic: String? = null
         private set
 
-    constructor(context: Context, scope: CoroutineScope) : this(context, scope, booleanArrayOf(false))
+    constructor(context: Context, scope: CoroutineScope) : this(context, scope, booleanArrayOf(false), CompletableDeferred())
 
     internal constructor(
         timing: Timing = Timing({ System.nanoTime() / 1_000_000 }, {}),
         spotify: SpotifyResolver = SpotifyResolver(),
         newPipe: suspend (String) -> StreamInfo? = { null },
         newPipeTrack: suspend (String) -> TrackItem? = { null },
+        newPipePlaylist: suspend (String, Int) -> List<TrackItem>? = { _, _ -> null },
+        newPipeRelated: suspend (String) -> List<TrackItem>? = { null },
+        searchFirstForStream: suspend (String) -> TrackItem? = { null },
         invocation: suspend (String, List<String>) -> String,
-    ) : this(CompletableDeferred(Unit), { true }, invocation, timing, spotify, { url, _ -> newPipe(url) }, newPipeTrack)
+    ) : this(
+        ready = CompletableDeferred(Unit),
+        availability = { true },
+        invocation = invocation,
+        timing = timing,
+        spotify = spotify,
+        newPipe = { url, _ -> newPipe(url) },
+        newPipeTrack = newPipeTrack,
+        newPipePlaylist = newPipePlaylist,
+        newPipeRelated = newPipeRelated,
+        searchFirstForStream = searchFirstForStream,
+    )
 
     suspend fun isAvailable(): Boolean { ready.await(); return availability() }
 
@@ -121,31 +157,71 @@ class ExtractorRepository private constructor(
         return listOfNotNull(run(url, listOf("--no-playlist", "-j")).lineSequence().mapNotNull { parseMetadataLine(it, "webpage_url") }.firstOrNull())
     }
 
+    private suspend fun resolveYouTubePlaylist(url: String): List<TrackItem> {
+        if (isYouTubeUrl(url)) {
+            try {
+                val native = newPipePlaylist(url, 200)
+                if (!native.isNullOrEmpty()) return native.take(200)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+        return run(url, listOf("--flat-playlist", "--playlist-end", "200", "-j"))
+            .lineSequence()
+            .mapNotNull(::parseFlatPlaylistLine)
+            .take(200)
+            .toList()
+    }
+
     suspend fun resolveInputs(input: String): List<TrackItem> = timing.measure(Timing.Stage.METADATA) { withContext(Dispatchers.IO) {
         when (val kind = InputClassifier.classify(input)) {
             is InputKind.SearchQuery -> searchFirstTrack(kind.value)
             is InputKind.DirectUrl -> resolveDirectUrl(kind.value)
-            is InputKind.YouTubePlaylist -> run(kind.value, listOf("--flat-playlist", "--playlist-end", "200", "-j")).lineSequence().mapNotNull(::parseFlatPlaylistLine).take(200).toList()
+            is InputKind.YouTubePlaylist -> resolveYouTubePlaylist(kind.value)
             is InputKind.SpotifyUrl -> spotify.resolve(kind.value) { query -> searchFirstTrack(query) }
         }.ifEmpty { throw ExtractorError.NoResults }
     } }
 
     suspend fun fetchRelated(anchor: TrackItem): List<TrackItem> = withContext(Dispatchers.IO) {
+        val titles = mutableSetOf(canonicalTitle(anchor.title))
+        val ids = mutableSetOf<String>()
+        fun filterUnique(candidates: Sequence<TrackItem>): List<TrackItem> {
+            val deduplicated = candidates.filter { track ->
+                val title = canonicalTitle(track.title)
+                track.id != anchor.id && title.isNotEmpty() && title !in titles && ids.add(track.id) && titles.add(title)
+            }.take(50).toList()
+            val singleTrackLength = deduplicated.filter { track ->
+                track.durationSecs == null || track.durationSecs in 1..MAX_AUTOPLAY_DURATION_SECS
+            }
+            return singleTrackLength.ifEmpty { deduplicated }
+        }
+
+        val youtube = isYouTubeUrl(anchor.originalUrl)
+        if (youtube) {
+            try {
+                val native = newPipeRelated(anchor.originalUrl)
+                if (!native.isNullOrEmpty()) {
+                    val filtered = filterUnique(native.asSequence())
+                    if (filtered.isNotEmpty()) return@withContext filtered
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+
         val search = "ytsearch50:${anchor.title} ${anchor.artist ?: ""} audio"
         val searchArgs = listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "-j")
-        val youtube = isYouTubeUrl(anchor.originalUrl)
         val safeId = anchor.id.matches(Regex("[A-Za-z0-9_-]+"))
         val raw = if (youtube && safeId) {
             try {
                 run("https://www.youtube.com/watch?v=${anchor.id}&list=RD${anchor.id}", listOf("--flat-playlist", "-I", "2:50", "-j"))
             } catch (_: ExtractorError) { run(search, searchArgs) }
         } else run(search, searchArgs)
-        val titles = mutableSetOf(canonicalTitle(anchor.title))
-        val ids = mutableSetOf<String>()
-        raw.lineSequence().mapNotNull(::parseMetadataLine).filter { track ->
-            val title = canonicalTitle(track.title)
-            track.id != anchor.id && title.isNotEmpty() && title !in titles && ids.add(track.id) && titles.add(title)
-        }.take(50).toList().ifEmpty { throw ExtractorError.NoResults }
+        filterUnique(raw.lineSequence().mapNotNull(::parseMetadataLine)).ifEmpty { throw ExtractorError.NoResults }
     }
 
     suspend fun resolveStream(
@@ -166,11 +242,19 @@ class ExtractorRepository private constructor(
             }
             throw error
         }
-        if (!finalOnly && !skipNewPipe && isYouTubeUrl(track.originalUrl)) {
+        val isYtSearchTarget = track.originalUrl.startsWith("ytsearch1:")
+        if (!finalOnly && !skipNewPipe && (isYouTubeUrl(track.originalUrl) || isYtSearchTarget)) {
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
             try {
-                val stream = newPipe(track.originalUrl, quality)
+                val targetUrl = if (isYtSearchTarget) {
+                    val query = track.originalUrl.removePrefix("ytsearch1:").trim()
+                    val resolved = if (query.isNotEmpty()) searchFirstForStream(query) else null
+                    resolved?.originalUrl?.takeIf(::isYouTubeUrl)
+                } else {
+                    track.originalUrl
+                }
+                val stream = if (targetUrl != null) newPipe(targetUrl, quality) else null
                 if (stream != null) {
                     outcome = Timing.Outcome.UNUSABLE_STREAM
                     withContext(Dispatchers.IO) { InputClassifier.validateStreamUrl(stream.url) }
@@ -229,6 +313,7 @@ class ExtractorRepository private constructor(
     }
 
     private suspend fun run(target: String, args: List<String>): String {
+        onInitRequested?.invoke()
         timing.measure(Timing.Stage.INIT_WAIT) {
             if (!isAvailable()) throw ExtractorError.MissingBinary
         }

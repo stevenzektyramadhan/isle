@@ -41,4 +41,12 @@ class NewPipeResolverTest {
         )
         assertEquals("m4a-96", NewPipeResolver.selectAudioStream(aboveRangeOnly, AudioQuality.DATA_SAVER)?.id)
     }
+
+    @Test fun extractsYoutubeVideoIdFromSupportedUrls() {
+        assertEquals("dQw4w9WgXcQ", NewPipeResolver.extractYoutubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", NewPipeResolver.extractYoutubeVideoId("https://youtu.be/dQw4w9WgXcQ?t=10"))
+        assertEquals("dQw4w9WgXcQ", NewPipeResolver.extractYoutubeVideoId("https://m.youtube.com/shorts/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", NewPipeResolver.extractYoutubeVideoId("https://www.youtube.com/live/dQw4w9WgXcQ"))
+        assertNull(NewPipeResolver.extractYoutubeVideoId("https://example.com/watch?v=dQw4w9WgXcQ"))
+    }
 }

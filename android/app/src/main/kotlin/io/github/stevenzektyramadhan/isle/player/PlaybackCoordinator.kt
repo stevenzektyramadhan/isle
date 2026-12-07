@@ -32,7 +32,7 @@ internal class PlaybackCoordinator(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     private val queue = QueueManager()
-    private val preparation = NextTrackPreparation<ResolvedStream>(nowMillis)
+    private val preparation = NextTrackPreparation<ResolvedStream>(nowMillis = nowMillis)
     private var job: Job? = null
     private var prefetch: Job? = null
     private var preparedRadio: Pair<TrackItem, List<TrackItem>>? = null
@@ -55,6 +55,8 @@ internal class PlaybackCoordinator(
     private var lastProgressSaveMillis = 0L
     private val mutableState = MutableStateFlow(PlayerState())
     val state = mutableState.asStateFlow()
+    private val mutablePosition = MutableStateFlow(PlaybackPosition())
+    val position: StateFlow<PlaybackPosition> = mutablePosition.asStateFlow()
     private val preferences = settings?.let { store ->
         PlayerPreferences(store, scope, object : PlayerPreferences.Target {
             override fun restoreVolume(volume: Float) = applyVolume(volume)
@@ -67,7 +69,7 @@ internal class PlaybackCoordinator(
                 if (session) settings.session?.let { saved ->
                     queue.restore(saved.current, saved.queue)
                     restoredPosition = saved.positionSecs
-                    mutableState.update { it.copy(elapsedSecs = saved.positionSecs, elapsedMillis = saved.positionSecs * 1000L, durationSecs = saved.current?.durationSecs) }
+                    mutablePosition.value = PlaybackPosition(saved.positionSecs * 1000L, saved.current?.durationSecs)
                     publish(false, persist = false)
                 }
                 mutableState.update { it.copy(favorites = if (favorites) settings.favorites else it.favorites, listeningHistory = if (history) settings.listeningHistory else it.listeningHistory) }
@@ -156,14 +158,14 @@ internal class PlaybackCoordinator(
             }
             is PlayerCommand.SetVolume -> if (command.volume.isFinite()) {
                 applyVolume(command.volume.coerceIn(0f, 1f))
-                preferences?.volume(state.value.volume)
+                if (command.persist) preferences?.volume(state.value.volume)
             }
             is PlayerCommand.SeekTo -> {
-                val duration = state.value.durationSecs ?: state.value.currentTrack?.durationSecs
+                val duration = mutablePosition.value.durationSecs ?: state.value.currentTrack?.durationSecs
                 if (acceptsInstalled(installedGeneration) && duration != null && duration > 0) {
                     val seconds = command.seconds.coerceIn(0, duration)
                     output.seekTo(seconds)
-                    mutableState.update { it.copy(elapsedSecs = seconds, elapsedMillis = seconds * 1000L) }
+                    mutablePosition.value = mutablePosition.value.copy(elapsedMillis = seconds * 1000L)
                     saveSession()
                 }
             }
@@ -215,8 +217,8 @@ internal class PlaybackCoordinator(
             ?: Long.MAX_VALUE
         val clampedMillis = positionMillis.coerceIn(0L, maxMillis)
         val positionSecs = clampedMillis / 1000L
-        val changed = state.value.elapsedSecs != positionSecs
-        mutableState.update { it.copy(elapsedSecs = positionSecs, elapsedMillis = clampedMillis, durationSecs = durationSecs) }
+        val changed = mutablePosition.value.elapsedSecs != positionSecs
+        mutablePosition.value = PlaybackPosition(clampedMillis, durationSecs)
         val now = nowMillis()
         if (changed && now - lastProgressSaveMillis >= 10_000L) saveSession(now)
     }
@@ -318,10 +320,8 @@ internal class PlaybackCoordinator(
         installedGeneration = -1L
         retainedInstalledGeneration = null
         output.stop()
-        mutableState.update {
-            val secs = restoredPosition ?: 0
-            it.copy(elapsedSecs = secs, elapsedMillis = secs * 1000L, durationSecs = track.durationSecs?.takeIf { seconds -> seconds > 0 })
-        }
+        val secs = restoredPosition ?: 0L
+        mutablePosition.value = PlaybackPosition(secs * 1000L, track.durationSecs?.takeIf { seconds -> seconds > 0 })
         pendingActivation = Activation(track, nextOrigin)
         origin = nextOrigin
         publish(true)
@@ -360,7 +360,7 @@ internal class PlaybackCoordinator(
     fun ready(current: Long) {
         if (acceptsInstalled(current)) {
             queue.activationSucceeded()
-            restoredPosition?.let { position -> output.seekTo(position.coerceIn(0, state.value.durationSecs ?: Long.MAX_VALUE)); restoredPosition = null }
+            restoredPosition?.let { position -> output.seekTo(position.coerceIn(0, mutablePosition.value.durationSecs ?: Long.MAX_VALUE)); restoredPosition = null }
         }
     }
 
@@ -370,11 +370,11 @@ internal class PlaybackCoordinator(
             if (pendingInputGeneration != null) {
                 invalidate(); halt(null); restoredPosition = 0
             } else setPlaying(false)
-            pendingEndGeneration = null; cancelSleepTimer(); output.seekTo(0); mutableState.update { it.copy(elapsedSecs = 0, elapsedMillis = 0L) }; saveSession(); return
+            pendingEndGeneration = null; cancelSleepTimer(); output.seekTo(0); mutablePosition.value = mutablePosition.value.copy(elapsedMillis = 0L); saveSession(); return
         }
         if (pendingInputGeneration == null && !state.value.isLoading && state.value.repeatMode == RepeatMode.ONE) {
             output.seekTo(0)
-            mutableState.update { it.copy(elapsedSecs = 0, elapsedMillis = 0L) }
+            mutablePosition.value = mutablePosition.value.copy(elapsedMillis = 0L)
             playWhenReady = true
             output.play(true)
             saveSession()
@@ -514,7 +514,7 @@ internal class PlaybackCoordinator(
         preferences?.let {
             if (it.isRestored()) {
                 lastProgressSaveMillis = now
-                it.session(SavedSession(queue.current, queue.queue, state.value.elapsedSecs))
+                it.session(SavedSession(queue.current, queue.queue, mutablePosition.value.elapsedSecs))
             }
         }
     }
@@ -523,7 +523,7 @@ internal class PlaybackCoordinator(
         return "service:$causeName"
     }
 
-    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, elapsedMillis = 0L, durationSecs = null) }; publish(false, message, detail) }
+    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false) }; mutablePosition.value = PlaybackPosition(); publish(false, message, detail) }
     private fun publish(loading: Boolean, message: String? = null, detail: String? = null, persist: Boolean = true) {
         mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message, statusDetail = detail) }
         if (persist) saveSession()

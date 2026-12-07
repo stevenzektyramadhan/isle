@@ -74,6 +74,13 @@ fun TrackItem.effectiveArtworkUrl(): String? {
 data class StreamInfo(val url: String, val userAgent: String?)
 data class SavedSession(val current: TrackItem?, val queue: List<TrackItem>, val positionSecs: Long)
 enum class SleepTimerPreset(val minutes: Long?) { MINUTES_15(15), MINUTES_30(30), MINUTES_45(45), MINUTES_60(60), END_OF_TRACK(null) }
+data class PlaybackPosition(
+    val elapsedMillis: Long = 0L,
+    val durationSecs: Long? = null,
+) {
+    val elapsedSecs: Long get() = elapsedMillis / 1000L
+}
+
 data class PlayerState(
     val currentTrack: TrackItem? = null,
     val isPlaying: Boolean = false,
@@ -86,8 +93,6 @@ data class PlayerState(
     val autoplayAnchor: TrackItem? = null,
     val autoplayFetched: Boolean = false,
     val volume: Float = 1f,
-    val elapsedSecs: Long = 0,
-    val durationSecs: Long? = null,
     val preferencesError: String? = null,
     val statusDetail: String? = null,
     val favorites: List<TrackItem> = emptyList(),
@@ -97,7 +102,6 @@ data class PlayerState(
     val audioQuality: AudioQuality = AudioQuality.HIGH,
     val showArtwork: Boolean = true,
     val repeatMode: RepeatMode = RepeatMode.OFF,
-    val elapsedMillis: Long = 0L,
 ) {
     val status: PlayerStatus? get() = statusMessage?.let(::classifyPlayerStatus)
 }
@@ -120,7 +124,7 @@ sealed interface PlayerCommand {
     data object Pause : PlayerCommand
     data object ClearQueue : PlayerCommand
     data object ToggleAutoplay : PlayerCommand
-    data class SetVolume(val volume: Float) : PlayerCommand
+    data class SetVolume(val volume: Float, val persist: Boolean = true) : PlayerCommand
     data class SeekTo(val seconds: Long) : PlayerCommand
     data class RemoveQueueItem(val index: Int) : PlayerCommand
     data class MoveQueueItem(val fromIndex: Int, val toIndex: Int) : PlayerCommand

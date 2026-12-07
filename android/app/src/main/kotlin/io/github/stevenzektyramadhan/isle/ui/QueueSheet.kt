@@ -177,8 +177,16 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                     )
                 }
             } else {
+                val queueKeys = remember(state.queue) {
+                    val counts = HashMap<String, Int>(state.queue.size)
+                    state.queue.map { track ->
+                        val seen = counts[track.originalUrl] ?: 0
+                        counts[track.originalUrl] = seen + 1
+                        "${track.originalUrl}#$seen"
+                    }
+                }
                 LazyColumn(Modifier.weight(1f, fill = false)) {
-                    itemsIndexed(state.queue) { index, item ->
+                    itemsIndexed(state.queue, key = { index, _ -> queueKeys[index] }) { index, item ->
                         var menuExpanded by remember { mutableStateOf(false) }
                         Row(
                             Modifier

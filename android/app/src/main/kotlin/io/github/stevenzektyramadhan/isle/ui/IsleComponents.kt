@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,7 +111,7 @@ fun IsleIconButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val motionAllowed = rememberMotionEnabled()
+    val motionAllowed = LocalMotionEnabled.current
     IconButton(
         onClick = onClick,
         enabled = enabled,
@@ -132,7 +133,7 @@ fun PlayPauseButton(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val motionAllowed = rememberMotionEnabled()
+    val motionAllowed = LocalMotionEnabled.current
     val haptics = LocalHapticFeedback.current
     Button(
         onClick = {
@@ -309,7 +310,7 @@ fun TrackThumbnail(
     placeholder: @Composable () -> Unit,
 ) {
     val bitmap by produceState<Bitmap?>(initialValue = null, key1 = artworkUrl, key2 = showArtwork) {
-        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl) else null
+        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl, maxDimPx = 160) else null
     }
     Surface(
         shape = RoundedCornerShape(cornerRadius),
@@ -341,9 +342,9 @@ fun TrackArtworkCard(
     showArtwork: Boolean = true,
 ) {
     val bitmap by produceState<Bitmap?>(initialValue = null, key1 = artworkUrl, key2 = showArtwork) {
-        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl) else null
+        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl, maxDimPx = 512) else null
     }
-    val motionAllowed = rememberMotionEnabled()
+    val motionAllowed = LocalMotionEnabled.current
     val primary = MaterialTheme.colorScheme.primary
     val subtleRing = IsleColors.artworkGroove
     val transition = rememberInfiniteTransition(label = "artwork-motion")
@@ -460,7 +461,7 @@ fun TrackArtworkCard(
 @Composable
 fun EqualizerBars(modifier: Modifier = Modifier, playing: Boolean) {
     val color = MaterialTheme.colorScheme.primary
-    val motionAllowed = rememberMotionEnabled()
+    val motionAllowed = LocalMotionEnabled.current
     val heights = if (playing && motionAllowed) {
         val transition = rememberInfiniteTransition(label = "equalizer")
         listOf(0.32f, 0.48f, 0.24f).mapIndexed { index, low ->
@@ -485,6 +486,8 @@ fun EqualizerBars(modifier: Modifier = Modifier, playing: Boolean) {
         }
     }
 }
+
+internal val LocalMotionEnabled = compositionLocalOf { true }
 
 @Composable
 internal fun rememberMotionEnabled(): Boolean {

@@ -13,7 +13,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 internal object YouTubeSearch {
-    private val http = SpotifyHttpClient()
+    private val http: SpotifyHttpClient get() = SharedHttpClient.spotifyHttp
     private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun searchFirst(query: String): TrackItem? = search(query, limit = 1).firstOrNull()

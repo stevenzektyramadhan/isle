@@ -53,7 +53,7 @@ internal fun parseSpotifyEmbedTracks(html: String): List<TrackItem>? {
 
 internal fun parseSpotifyOembedTitle(raw: String): String? = parseObject(raw)?.string("title")?.trim()?.takeIf { it.isNotEmpty() }
 
-internal class SpotifyResolver(private val fetch: suspend (String) -> String = SpotifyHttpClient()::get) {
+internal class SpotifyResolver(private val fetch: suspend (String) -> String = SharedHttpClient.spotifyHttp::get) {
     suspend fun resolve(input: String, search: suspend (String) -> List<TrackItem>): List<TrackItem> {
         val resource = parseSpotifyResource(input) ?: throw ExtractorError.NoResults
         val tracks = try {

@@ -55,7 +55,7 @@ class PlaybackCoordinatorTest {
             gate.complete(Unit)
             yield(); yield()
             assertEquals(item, coordinator.state.value.currentTrack)
-            assertEquals(7L, coordinator.state.value.elapsedSecs)
+            assertEquals(7L, coordinator.position.value.elapsedSecs)
             assertEquals(listOf(item), coordinator.state.value.listeningHistory)
             assertEquals(snapshot.session, store.saved.session)
         } finally { coordinator.release() }
@@ -232,20 +232,20 @@ class PlaybackCoordinatorTest {
             coordinator.dispatch(PlayerCommand.SubmitInput("song"))
             coordinator.settled()
             coordinator.progress(3, 12)
-            assertEquals(3L, coordinator.state.value.elapsedSecs)
-            assertEquals(12L, coordinator.state.value.durationSecs)
+            assertEquals(3L, coordinator.position.value.elapsedSecs)
+            assertEquals(12L, coordinator.position.value.durationSecs)
             coordinator.dispatch(PlayerCommand.SeekTo(Long.MAX_VALUE))
-            assertEquals(12L, coordinator.state.value.elapsedSecs)
+            assertEquals(12L, coordinator.position.value.elapsedSecs)
             coordinator.dispatch(PlayerCommand.SeekTo(-5))
             assertEquals(listOf(12L, 0L), output.seeks)
             coordinator.progress(20, 12)
-            assertEquals(12L, coordinator.state.value.elapsedSecs)
+            assertEquals(12L, coordinator.position.value.elapsedSecs)
             coordinator.dispatch(PlayerCommand.Stop)
             coordinator.progress(8, 12)
             coordinator.dispatch(PlayerCommand.SeekTo(4))
             assertEquals(listOf(12L, 0L), output.seeks)
-            assertEquals(0L, coordinator.state.value.elapsedSecs)
-            assertNull(coordinator.state.value.durationSecs)
+            assertEquals(0L, coordinator.position.value.elapsedSecs)
+            assertNull(coordinator.position.value.durationSecs)
         } finally { coordinator.release() }
     }
 
@@ -806,8 +806,9 @@ class PlaybackCoordinatorTest {
         } finally { gate.complete(Unit); coordinator.release() }
     }
 
-    @Test fun prefetchedStreamIsConsumedOnlyBeforeSixtySeconds() = runBlocking {
-        for ((age, expectedResolutions) in listOf(59_999L to 2, 60_000L to 3)) {
+    @Test fun prefetchedStreamIsConsumedOnlyBeforeTtl() = runBlocking {
+        val ttl = NextTrackPreparation.DEFAULT_TTL_MS
+        for ((age, expectedResolutions) in listOf((ttl - 1) to 2, ttl to 3)) {
             var now = 0L
             var resolutions = 0
             val prepared = CompletableDeferred<Unit>()
@@ -830,7 +831,8 @@ class PlaybackCoordinatorTest {
     }
 
     @Test fun prefetchMetricsDistinguishHitFromMissWithoutTrackData() = runBlocking {
-        for ((age, outcome) in listOf(59_999L to "hit", 60_000L to "miss")) {
+        val ttl = NextTrackPreparation.DEFAULT_TTL_MS
+        for ((age, outcome) in listOf((ttl - 1) to "hit", ttl to "miss")) {
             var now = 0L
             val lines = mutableListOf<String>()
             val completed = CompletableDeferred<Unit>()
@@ -998,7 +1000,7 @@ class PlaybackCoordinatorTest {
             coordinator.progress(8, 10)
             coordinator.ended(coordinator.generation)
             assertEquals(installsBeforeRepeat, output.installed.size)
-            assertEquals(0L, coordinator.state.value.elapsedSecs)
+            assertEquals(0L, coordinator.position.value.elapsedSecs)
             assertTrue(output.playing)
 
             coordinator.dispatch(PlayerCommand.SetAudioQuality(AudioQuality.DATA_SAVER))
@@ -1021,18 +1023,47 @@ class PlaybackCoordinatorTest {
         try {
             coordinator.dispatch(PlayerCommand.SubmitInput("song"))
             coordinator.settled()
+            val stateBeforeProgress = coordinator.state.value
             coordinator.progressMillis(12_450L, 120_000L)
-            assertEquals(12_450L, coordinator.state.value.elapsedMillis)
-            assertEquals(12L, coordinator.state.value.elapsedSecs)
-            assertEquals(120L, coordinator.state.value.durationSecs)
+            assertSame(stateBeforeProgress, coordinator.state.value)
+            assertEquals(12_450L, coordinator.position.value.elapsedMillis)
+            assertEquals(12L, coordinator.position.value.elapsedSecs)
+            assertEquals(120L, coordinator.position.value.durationSecs)
 
             coordinator.dispatch(PlayerCommand.SeekTo(30))
-            assertEquals(30_000L, coordinator.state.value.elapsedMillis)
-            assertEquals(30L, coordinator.state.value.elapsedSecs)
+            assertEquals(30_000L, coordinator.position.value.elapsedMillis)
+            assertEquals(30L, coordinator.position.value.elapsedSecs)
 
             coordinator.dispatch(PlayerCommand.Stop)
-            assertEquals(0L, coordinator.state.value.elapsedMillis)
-            assertEquals(0L, coordinator.state.value.elapsedSecs)
+            assertEquals(0L, coordinator.position.value.elapsedMillis)
+            assertEquals(0L, coordinator.position.value.elapsedSecs)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun transientVolumeSkipsPersistenceUntilCommitted() = runBlocking {
+        var writes = 0
+        val store = object : LibraryStore(PlayerSettings()) {
+            override suspend fun setVolume(volume: Float) {
+                writes++
+                super.setVolume(volume)
+            }
+        }
+        val output = Output()
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(repository(), this, output, settings = store)
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.SetVolume(0.5f, persist = false))
+            yield()
+            assertEquals(0.5f, coordinator.state.value.volume)
+            assertEquals(0.5f, output.appliedVolume)
+            assertEquals(0, writes)
+            assertEquals(1f, store.saved.volume)
+
+            coordinator.dispatch(PlayerCommand.SetVolume(0.6f, persist = true))
+            yield()
+            assertEquals(0.6f, coordinator.state.value.volume)
+            assertEquals(1, writes)
+            assertEquals(0.6f, store.saved.volume)
         } finally { coordinator.release() }
     }
 }

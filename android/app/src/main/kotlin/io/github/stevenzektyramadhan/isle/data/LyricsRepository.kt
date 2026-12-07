@@ -1,6 +1,6 @@
 package io.github.stevenzektyramadhan.isle.data
 
-import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyHttpClient
+import io.github.stevenzektyramadhan.isle.data.extractor.SharedHttpClient
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import kotlin.math.abs
@@ -60,7 +60,7 @@ internal object LyricsStore {
 }
 
 internal class LyricsRepository(
-    private val fetch: suspend (String) -> String = SpotifyHttpClient()::get,
+    private val fetch: suspend (String) -> String = SharedHttpClient.spotifyHttp::get,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val cache = object : LinkedHashMap<String, LyricsFetchResult>(64, 0.75f, true) {
