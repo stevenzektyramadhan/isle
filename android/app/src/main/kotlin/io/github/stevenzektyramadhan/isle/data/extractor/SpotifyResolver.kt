@@ -25,6 +25,11 @@ internal fun parseSpotifyResource(input: String): SpotifyResource? {
 
 private fun parseObject(raw: String): JsonObject? = try { Json.parseToJsonElement(raw) as? JsonObject } catch (_: IllegalArgumentException) { null }
 private fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+private fun extractCoverArt(obj: JsonObject?): String? {
+    val sources = (obj?.get("coverArt") as? JsonObject)?.get("sources") as? JsonArray ?: return null
+    return sources.mapNotNull { (it as? JsonObject)?.string("url")?.trim() }
+        .firstOrNull { it.startsWith("https://") || it.startsWith("http://") }
+}
 
 internal fun parseSpotifyEmbedTracks(html: String): List<TrackItem>? {
     val marker = "<script id=\"__NEXT_DATA__\" type=\"application/json\">"
@@ -32,6 +37,7 @@ internal fun parseSpotifyEmbedTracks(html: String): List<TrackItem>? {
     val root = parseObject(html.substringAfter(marker).substringBefore("</script>")) ?: return null
     var entity = root
     for (key in listOf("props", "pageProps", "state", "data", "entity")) entity = entity[key] as? JsonObject ?: return null
+    val entityCover = extractCoverArt(entity)
     val entries = (entity["trackList"] as? JsonArray) ?: listOf(entity)
     return entries.mapNotNull { value ->
         val entry = value as? JsonObject ?: return@mapNotNull null
@@ -40,7 +46,8 @@ internal fun parseSpotifyEmbedTracks(html: String): List<TrackItem>? {
         val artist = rawArtist?.replace('\u00a0', ' ')?.trim()?.takeIf { it.isNotEmpty() }
         val id = entry.string("uri")?.substringAfterLast(':')?.takeIf { it.isNotEmpty() } ?: title
         val duration = (entry["duration"] as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toULongOrNull()?.div(1000u)?.takeIf { it <= Long.MAX_VALUE.toULong() }?.toLong()
-        TrackItem(id, title, artist, "ytsearch1:$title${artist?.let { " $it" }.orEmpty()} Official Audio", duration)
+        val artwork = extractCoverArt(entry) ?: entityCover
+        TrackItem(id, title, artist, "ytsearch1:$title${artist?.let { " $it" }.orEmpty()} Official Audio", duration, artwork)
     }.takeIf { it.isNotEmpty() }
 }
 

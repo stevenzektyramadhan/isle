@@ -1,8 +1,12 @@
 package io.github.stevenzektyramadhan.isle.ui
 
 import android.content.pm.PackageManager
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,7 +19,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -23,6 +30,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import io.github.stevenzektyramadhan.isle.model.AudioQuality
+import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +62,7 @@ import java.util.Date
 fun SettingsScreen(
     playerState: PlayerState,
     appUpdate: AppUpdateViewModel,
+    onCommand: (PlayerCommand) -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -103,56 +116,42 @@ fun SettingsScreen(
                 Modifier.widthIn(max = 640.dp).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                // About group
-                SettingsSection(title = stringResource(R.string.settings_about_section)) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Playback settings group (user-facing first)
+                SettingsSection(title = stringResource(R.string.settings_playback_section)) {
+                    Column {
+                        Column(
+                            Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                             Text(
-                                stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.titleLarge,
+                                stringResource(R.string.settings_audio_quality),
+                                style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
-                            if (versionName.isNotEmpty()) {
-                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                                    Text(
-                                        "v$versionName",
-                                        Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                        style = IsleTypography.tabularDuration,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
+                            AudioQualitySegmentedPill(
+                                selected = playerState.audioQuality,
+                                onSelect = { onCommand(PlayerCommand.SetAudioQuality(it)) },
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (playerState.audioQuality == AudioQuality.HIGH) {
+                                        R.string.settings_quality_high_desc
+                                    } else {
+                                        R.string.settings_quality_saver_desc
+                                    },
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        Text(
-                            stringResource(R.string.settings_description),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        HorizontalDivider(color = IsleColors.divider)
+                        SwitchRow(
+                            title = stringResource(R.string.settings_show_artwork),
+                            subtitle = stringResource(R.string.settings_show_artwork_desc),
+                            checked = playerState.showArtwork,
+                            onCheckedChange = { onCommand(PlayerCommand.SetShowArtwork(it)) },
                         )
                     }
-                }
-
-                // App updates group
-                SettingsSection(title = stringResource(R.string.settings_update_section)) {
-                    Column {
-                        SettingsActionRow(
-                            title = if (appUpdate.checking) stringResource(R.string.settings_checking_isle) else stringResource(R.string.settings_check_isle_update),
-                            subtitle = if (appUpdate.manual && !appUpdate.checking) {
-                                when (appUpdate.result) {
-                                    AppUpdateResult.Current -> stringResource(R.string.settings_isle_up_to_date)
-                                    AppUpdateResult.Error -> stringResource(R.string.settings_isle_update_error)
-                                    else -> null
-                                }
-                            } else null,
-                            subtitleError = appUpdate.manual && !appUpdate.checking && appUpdate.result == AppUpdateResult.Error,
-                            enabled = !appUpdate.checking,
-                            loading = appUpdate.checking,
-                            onClick = { appUpdate.check(true) },
-                        )
-                    }
-                }
-
-                if (appUpdate.result is AppUpdateResult.Available) {
-                    AppUpdateNotice(appUpdate, context, Modifier.fillMaxWidth())
                 }
 
                 // Audio engine group
@@ -230,6 +229,58 @@ fun SettingsScreen(
                                     }
                                 }
                             },
+                        )
+                    }
+                }
+
+                // App updates group
+                SettingsSection(title = stringResource(R.string.settings_update_section)) {
+                    Column {
+                        SettingsActionRow(
+                            title = if (appUpdate.checking) stringResource(R.string.settings_checking_isle) else stringResource(R.string.settings_check_isle_update),
+                            subtitle = if (appUpdate.manual && !appUpdate.checking) {
+                                when (appUpdate.result) {
+                                    AppUpdateResult.Current -> stringResource(R.string.settings_isle_up_to_date)
+                                    AppUpdateResult.Error -> stringResource(R.string.settings_isle_update_error)
+                                    else -> null
+                                }
+                            } else null,
+                            subtitleError = appUpdate.manual && !appUpdate.checking && appUpdate.result == AppUpdateResult.Error,
+                            enabled = !appUpdate.checking,
+                            loading = appUpdate.checking,
+                            onClick = { appUpdate.check(true) },
+                        )
+                    }
+                }
+
+                if (appUpdate.result is AppUpdateResult.Available) {
+                    AppUpdateNotice(appUpdate, context, Modifier.fillMaxWidth())
+                }
+
+                // About group (bottom)
+                SettingsSection(title = stringResource(R.string.settings_about_section)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                stringResource(R.string.app_name),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (versionName.isNotEmpty()) {
+                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                    Text(
+                                        "v$versionName",
+                                        Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                        style = IsleTypography.tabularDuration,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            stringResource(R.string.settings_description),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -311,6 +362,62 @@ private fun SettingsActionRow(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun AudioQualitySegmentedPill(
+    selected: AudioQuality,
+    onSelect: (AudioQuality) -> Unit,
+) {
+    val options = listOf(
+        AudioQuality.HIGH to stringResource(R.string.settings_quality_high_short),
+        AudioQuality.DATA_SAVER to stringResource(R.string.settings_quality_saver_short),
+    )
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = IsleColors.recessed,
+        border = BorderStroke(1.dp, IsleColors.subtleBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(4.dp)
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            options.forEach { (quality, label) ->
+                val active = selected == quality
+                val containerColor by animateColorAsState(
+                    targetValue = if (active) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+                    animationSpec = tween(160),
+                    label = "quality-tab-bg",
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = containerColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 40.dp)
+                        .selectable(
+                            selected = active,
+                            role = Role.RadioButton,
+                            onClick = { onSelect(quality) },
+                        ),
+                ) {
+                    Box(Modifier.padding(horizontal = 8.dp, vertical = 9.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
         }
     }
 }

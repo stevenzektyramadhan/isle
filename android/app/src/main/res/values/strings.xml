@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Isle</string>
+    <string name="app_name">BeLagu</string>
     <string name="status_engine_not_ready_title">Playback engine is not ready</string>
     <string name="status_engine_not_ready_message">yt-dlp is unavailable. Try updating it in Settings.</string>
     <string name="status_timeout_title">Connection timed out</string>
@@ -13,7 +13,7 @@
     <string name="status_playback_failed_title">Could not play</string>
     <string name="status_playback_failed_message">This song could not be loaded right now.</string>
     <string name="status_background_required_title">Playback interrupted</string>
-    <string name="status_background_required_message">Keep Isle open while loading, then try again.</string>
+    <string name="status_background_required_message">Keep BeLagu open while loading, then try again.</string>
     <string name="status_generic_title">Something went wrong</string>
     <string name="status_autoplay_stopped_title">Autoplay stopped</string>
     <string name="status_autoplay_stopped_message">There are no more songs to play.</string>
@@ -29,7 +29,7 @@
     <string name="settings">Settings</string>
     <string name="queue">Queue</string>
     <string name="volume">Volume</string>
-    <string name="home_title">Isle</string>
+    <string name="home_title">BeLagu</string>
     <string name="home_search_placeholder">Search songs or paste a link</string>
     <string name="home_clear">Clear search</string>
     <string name="home_paste">Paste from clipboard</string>
@@ -83,8 +83,8 @@
     <string name="sleep_timer_cancel">Cancel sleep timer</string>
     <string name="autoplay">Autoplay</string>
     <string name="autoplay_description">Keep playing similar songs when the queue ends</string>
-    <string name="update_available">Isle %1$s is available</string>
-    <string name="update_description">Download and install the latest version directly in Isle.</string>
+    <string name="update_available">BeLagu %1$s is available</string>
+    <string name="update_description">Download and install the latest version directly in BeLagu.</string>
     <string name="update_description_browser">Open the release page to download and install it yourself.</string>
     <string name="update_action">Update</string>
     <string name="update_later">Later</string>
@@ -93,7 +93,7 @@
     <string name="update_downloading_percent">Downloading update… %1$d%%</string>
     <string name="update_ready_to_install">Update downloaded and ready to install.</string>
     <string name="update_install_action">Install</string>
-    <string name="update_permission_needed">Allow Isle to install updates in Settings, then return to continue.</string>
+    <string name="update_permission_needed">Allow BeLagu to install updates in Settings, then return to continue.</string>
     <string name="update_allow_install">Allow &amp; Install</string>
     <string name="update_download_failed">Could not download the update. Check your connection or open in browser.</string>
     <string name="update_retry">Retry</string>
@@ -114,7 +114,7 @@
     <string name="settings_about_section">About</string>
     <string name="settings_update_section">App updates</string>
     <string name="settings_description">A lightweight audio player for music from search, YouTube, and Spotify. No account required.</string>
-    <string name="settings_check_isle_update">Check for Isle update</string>
+    <string name="settings_check_isle_update">Check for BeLagu update</string>
     <string name="settings_checking_isle">Checking for updates…</string>
     <string name="settings_isle_up_to_date">You’re on the latest version.</string>
     <string name="settings_isle_update_error">Could not check for updates. Check your connection and try again.</string>
@@ -131,4 +131,46 @@
     <string name="settings_ytdlp_last_checked">Last checked %1$s</string>
     <string name="settings_ytdlp_never_checked">Never checked</string>
     <string name="settings_back">Back</string>
+    <!-- Search & Queue actions -->
+    <string name="search_results_title">Results for “%1$s”</string>
+    <string name="search_results_searching">Searching…</string>
+    <string name="search_results_close">Close results</string>
+    <string name="action_play_now">Play now</string>
+    <string name="action_play_next">Play next</string>
+    <string name="action_add_to_queue">Add to queue</string>
+    <string name="feedback_added_next">Playing next: %1$s</string>
+    <string name="feedback_added_queue">Added to queue: %1$s</string>
+    <string name="queue_shuffle">Shuffle</string>
+    <!-- Repeat & Shuffle -->
+    <string name="player_shuffle">Shuffle queue</string>
+    <string name="player_repeat_off">Repeat off</string>
+    <string name="player_repeat_all">Repeat all</string>
+    <string name="player_repeat_one">Repeat one</string>
+    <!-- Lyrics -->
+    <string name="player_lyrics_toggle">Toggle lyrics</string>
+    <string name="lyrics_loading">Loading lyrics…</string>
+    <string name="lyrics_empty">No lyrics found for this track.</string>
+    <string name="lyrics_instrumental">Instrumental track</string>
+    <string name="lyrics_error">Could not load lyrics. Check your connection.</string>
+    <string name="lyrics_synced_hint">Tap: jump · Hold line: sync</string>
+    <string name="lyrics_offset_earlier">Advance lyrics by 0.5s</string>
+    <string name="lyrics_offset_later">Delay lyrics by 0.5s</string>
+    <string name="lyrics_offset_reset">%1$s · Reset</string>
+    <string name="lyrics_version_chip">v%1$d/%2$d</string>
+    <string name="lyrics_switch_version">Switch lyrics timing version</string>
+    <!-- Playback Settings -->
+    <string name="settings_playback_section">Playback</string>
+    <string name="settings_audio_quality">Audio quality</string>
+    <string name="settings_quality_high">High (~128 kbps)</string>
+    <string name="settings_quality_high_desc">Best clarity (~58 MB/hour)</string>
+    <string name="settings_quality_saver">Data saver (~50–70 kbps)</string>
+    <string name="settings_quality_saver_desc">Uses about half the mobile data (~28 MB/hour)</string>
+    <string name="settings_show_artwork">Show cover art</string>
+    <string name="settings_show_artwork_desc">Load track artwork instead of minimal vinyl cards</string>
+    <!-- UI Polish -->
+    <string name="player_utility_lyrics">Lyrics</string>
+    <string name="player_utility_autoplay">Autoplay</string>
+    <string name="lyrics_sync_toggle">Sync</string>
+    <string name="settings_quality_high_short">High · 128k</string>
+    <string name="settings_quality_saver_short">Saver · 64k</string>
 </resources>

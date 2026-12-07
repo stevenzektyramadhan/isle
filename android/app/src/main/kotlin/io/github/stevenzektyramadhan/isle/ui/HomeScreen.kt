@@ -40,11 +40,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -78,16 +82,19 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
-import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
-import io.github.stevenzektyramadhan.isle.model.TrackItem
+import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.model.PlayerStatus
+import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
+import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
 import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(
     state: HomeUiState,
+    searchState: SearchUiState = SearchUiState(),
+    onClearSearch: () -> Unit = {},
     onInputChange: (String) -> Unit,
     onSubmit: () -> Unit,
     onTogglePlayback: () -> Unit,
@@ -110,6 +117,14 @@ fun HomeScreen(
     val searchDescription = stringResource(R.string.search)
     var focused by rememberSaveable { mutableStateOf(false) }
     var selectedSection by rememberSaveable { mutableStateOf(HomeSection.Session) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
+    val showFeedback: (String) -> Unit = { message ->
+        snackbarScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
 
     val searchBorder by animateColorAsState(
         targetValue = if (focused) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else Color.Transparent,
@@ -219,7 +234,13 @@ fun HomeScreen(
                                     },
                                 )
                                 if (state.input.isNotEmpty()) {
-                                    IsleIconButton(onClick = { onInputChange("") }, modifier = Modifier.size(48.dp)) {
+                                    IsleIconButton(
+                                        onClick = {
+                                            onInputChange("")
+                                            onClearSearch()
+                                        },
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
                                         Icon(
                                             painterResource(R.drawable.ic_close),
                                             contentDescription = clearDescription,
@@ -280,11 +301,38 @@ fun HomeScreen(
                                 }
                             }
                         }
-                        Text(
-                            stringResource(R.string.home_search_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 4.dp),
+                        val searchModeActive = searchState.isSearching || searchState.results.isNotEmpty() || searchState.error != null
+                        if (!searchModeActive) {
+                            Text(
+                                stringResource(R.string.home_search_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                val searchModeActive = searchState.isSearching || searchState.results.isNotEmpty() || searchState.error != null
+                if (searchModeActive) {
+                    item(key = "search-results") {
+                        SearchResultsSection(
+                            searchState = searchState,
+                            showArtwork = state.player.showArtwork,
+                            onPlayTrack = { track ->
+                                onPlayTrack(track)
+                                onClearSearch()
+                            },
+                            onPlayNext = { track ->
+                                onCommand(PlayerCommand.PlayNext(track))
+                                showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                            },
+                            onEnqueue = { track ->
+                                onCommand(PlayerCommand.EnqueueTrack(track))
+                                showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                            },
+                            onRetry = onSubmit,
+                            onClose = onClearSearch,
                         )
                     }
                 }
@@ -350,90 +398,156 @@ fun HomeScreen(
                     }
                 }
 
-                item(key = "section-tabs") {
-                    HomeSectionTabs(
-                        selected = selectedSection,
-                        favoritesCount = favorites.size,
-                        historyCount = listeningHistory.size,
-                        onSelect = { selectedSection = it },
-                    )
-                }
-
-                when (selectedSection) {
-                    HomeSection.Session -> item(key = "session-body") {
-                        if (state.player.currentTrack != null) {
-                            HomeActiveSession(
-                                state = state.player,
-                                onOpenPlayer = onOpenPlayer,
-                                onOpenQueue = onOpenQueue,
-                            )
-                        } else {
-                            HomeIdleState()
-                        }
+                if (!searchModeActive) {
+                    item(key = "section-tabs") {
+                        HomeSectionTabs(
+                            selected = selectedSection,
+                            favoritesCount = favorites.size,
+                            historyCount = listeningHistory.size,
+                            onSelect = { selectedSection = it },
+                        )
                     }
 
-                    HomeSection.Favorites -> {
-                        if (favorites.isEmpty()) {
-                            item(key = "favorites-empty") {
-                                LibraryEmptyState(
-                                    icon = R.drawable.ic_favorite_border,
-                                    title = stringResource(R.string.favorites_empty_title),
-                                    message = stringResource(R.string.favorites_empty_message),
+                    when (selectedSection) {
+                        HomeSection.Session -> item(key = "session-body") {
+                            if (state.player.currentTrack != null) {
+                                HomeActiveSession(
+                                    state = state.player,
+                                    onOpenPlayer = onOpenPlayer,
+                                    onOpenQueue = onOpenQueue,
                                 )
+                            } else {
+                                HomeIdleState()
                             }
-                        } else {
-                            item(key = "favorites-header") {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(stringResource(R.string.favorites_title), style = MaterialTheme.typography.titleLarge)
-                                    TextButton(onClick = { onCommand(PlayerCommand.PlayFavorites(0)) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                                        Text(stringResource(R.string.favorites_play_all))
+                        }
+
+                        HomeSection.Favorites -> {
+                            if (favorites.isEmpty()) {
+                                item(key = "favorites-empty") {
+                                    LibraryEmptyState(
+                                        icon = R.drawable.ic_favorite_border,
+                                        title = stringResource(R.string.favorites_empty_title),
+                                        message = stringResource(R.string.favorites_empty_message),
+                                    )
+                                }
+                            } else {
+                                item(key = "favorites-header") {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(stringResource(R.string.favorites_title), style = MaterialTheme.typography.titleLarge)
+                                        TextButton(onClick = { onCommand(PlayerCommand.PlayFavorites(0)) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                            Text(stringResource(R.string.favorites_play_all))
+                                        }
+                                    }
+                                }
+                                item(key = "favorites-card") {
+                                    Surface(
+                                        shape = MaterialTheme.shapes.large,
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(Modifier.padding(vertical = 4.dp)) {
+                                            favorites.forEachIndexed { index, track ->
+                                                LibraryTrackRow(
+                                                    track = track,
+                                                    showArtwork = state.player.showArtwork,
+                                                    removeLabel = stringResource(R.string.favorite_remove),
+                                                    onPlay = { onCommand(PlayerCommand.PlayFavorites(index)) },
+                                                    onPlayNext = {
+                                                        onCommand(PlayerCommand.PlayNext(track))
+                                                        showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                                                    },
+                                                    onEnqueue = {
+                                                        onCommand(PlayerCommand.EnqueueTrack(track))
+                                                        showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                                                    },
+                                                    onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
+                                                )
+                                                if (index < favorites.lastIndex) {
+                                                    HorizontalDivider(
+                                                        color = IsleColors.divider,
+                                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            itemsIndexed(favorites, key = { index, track -> "fav:$index:${track.originalUrl}" }) { index, track ->
-                                LibraryTrackRow(
-                                    track = track,
-                                    playLabel = stringResource(R.string.library_play),
-                                    removeLabel = stringResource(R.string.favorite_remove),
-                                    onPlay = { onCommand(PlayerCommand.PlayFavorites(index)) },
-                                    onRemove = { onCommand(PlayerCommand.ToggleFavorite(track)) },
-                                )
-                            }
                         }
-                    }
 
-                    HomeSection.History -> {
-                        if (listeningHistory.isEmpty()) {
-                            item(key = "history-empty") {
-                                LibraryEmptyState(
-                                    icon = R.drawable.ic_music_note,
-                                    title = stringResource(R.string.history_empty_title),
-                                    message = stringResource(R.string.history_empty_message),
-                                )
-                            }
-                        } else {
-                            item(key = "history-header") {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(stringResource(R.string.history_title), style = MaterialTheme.typography.titleLarge)
-                                    TextButton(onClick = { onCommand(PlayerCommand.ClearListeningHistory) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                                        Text(stringResource(R.string.history_clear))
+                        HomeSection.History -> {
+                            if (listeningHistory.isEmpty()) {
+                                item(key = "history-empty") {
+                                    LibraryEmptyState(
+                                        icon = R.drawable.ic_music_note,
+                                        title = stringResource(R.string.history_empty_title),
+                                        message = stringResource(R.string.history_empty_message),
+                                    )
+                                }
+                            } else {
+                                item(key = "history-header") {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(stringResource(R.string.history_title), style = MaterialTheme.typography.titleLarge)
+                                        TextButton(onClick = { onCommand(PlayerCommand.ClearListeningHistory) }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                            Text(stringResource(R.string.history_clear))
+                                        }
                                     }
                                 }
-                            }
-                            itemsIndexed(listeningHistory, key = { index, track -> "hist:$index:${track.originalUrl}" }) { _, track ->
-                                LibraryTrackRow(
-                                    track = track,
-                                    playLabel = stringResource(R.string.library_play),
-                                    onPlay = { onPlayTrack(track) },
-                                )
+                                item(key = "history-card") {
+                                    Surface(
+                                        shape = MaterialTheme.shapes.large,
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Column(Modifier.padding(vertical = 4.dp)) {
+                                            listeningHistory.forEachIndexed { index, track ->
+                                                LibraryTrackRow(
+                                                    track = track,
+                                                    showArtwork = state.player.showArtwork,
+                                                    onPlay = { onPlayTrack(track) },
+                                                    onPlayNext = {
+                                                        onCommand(PlayerCommand.PlayNext(track))
+                                                        showFeedback(resources.getString(R.string.feedback_added_next, track.title))
+                                                    },
+                                                    onEnqueue = {
+                                                        onCommand(PlayerCommand.EnqueueTrack(track))
+                                                        showFeedback(resources.getString(R.string.feedback_added_queue, track.title))
+                                                    },
+                                                )
+                                                if (index < listeningHistory.lastIndex) {
+                                                    HorizontalDivider(
+                                                        color = IsleColors.divider,
+                                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = if (state.player.currentTrack != null) 96.dp else 16.dp),
+            ) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    shape = MaterialTheme.shapes.medium,
+                )
             }
 
             if (state.player.currentTrack != null) {
@@ -540,31 +654,259 @@ private fun LibraryEmptyState(icon: Int, title: String, message: String) {
 }
 
 @Composable
+private fun SearchResultsSection(
+    searchState: SearchUiState,
+    showArtwork: Boolean,
+    onPlayTrack: (TrackItem) -> Unit,
+    onPlayNext: (TrackItem) -> Unit,
+    onEnqueue: (TrackItem) -> Unit,
+    onRetry: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = if (searchState.isSearching) {
+                    stringResource(R.string.search_results_searching)
+                } else {
+                    stringResource(R.string.search_results_title, searchState.query)
+                },
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            IsleIconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_close),
+                    contentDescription = stringResource(R.string.search_results_close),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+
+        when {
+            searchState.isSearching -> {
+                LinearProgressIndicator(
+                    Modifier.fillMaxWidth().clip(CircleShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = IsleColors.sliderInactiveTrack,
+                )
+            }
+            searchState.error != null -> {
+                val mapped = mapStatus(searchState.error)
+                StatusCard(
+                    title = mapped.title(context),
+                    message = mapped.message(context),
+                    error = mapped.severity == StatusSeverity.Error,
+                    actions = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = onRetry, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                Text(stringResource(R.string.status_retry))
+                            }
+                            TextButton(onClick = onClose, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                Text(stringResource(R.string.status_dismiss))
+                            }
+                        }
+                    },
+                )
+            }
+            searchState.results.isNotEmpty() -> {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        searchState.results.forEachIndexed { index, track ->
+                            TrackPickerRow(
+                                track = track,
+                                showArtwork = showArtwork,
+                                onPlay = { onPlayTrack(track) },
+                                onPlayNext = { onPlayNext(track) },
+                                onEnqueue = { onEnqueue(track) },
+                            )
+                            if (index < searchState.results.lastIndex) {
+                                HorizontalDivider(
+                                    color = IsleColors.divider,
+                                    modifier = Modifier.padding(horizontal = 12.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackPickerRow(
+    track: TrackItem,
+    showArtwork: Boolean,
+    onPlay: () -> Unit,
+    onPlayNext: () -> Unit,
+    onEnqueue: () -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 60.dp)
+            .clickable(onClick = onPlay)
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TrackThumbnail(
+            artworkUrl = track.effectiveArtworkUrl(),
+            showArtwork = showArtwork,
+            modifier = Modifier.size(44.dp),
+            cornerRadius = 10.dp,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_music_note),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                track.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val subtitle = listOfNotNull(
+                track.artist?.takeIf(String::isNotBlank),
+                track.durationSecs?.let(::formatPlayerTime),
+            ).joinToString(" · ")
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Box {
+            IsleIconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_more_vert),
+                    contentDescription = stringResource(R.string.queue_item_actions),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_play_now)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_play), null) },
+                    onClick = { menuExpanded = false; onPlay() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_play_next)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_playlist_play), null) },
+                    onClick = { menuExpanded = false; onPlayNext() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_add_to_queue)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_queue_add), null) },
+                    onClick = { menuExpanded = false; onEnqueue() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LibraryTrackRow(
     track: TrackItem,
-    playLabel: String,
+    showArtwork: Boolean = true,
     removeLabel: String? = null,
     onPlay: () -> Unit,
+    onPlayNext: () -> Unit = {},
+    onEnqueue: () -> Unit = {},
     onRemove: (() -> Unit)? = null,
 ) {
-    Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainer) {
-        Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+    var menuExpanded by remember { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 60.dp)
+            .clickable(onClick = onPlay)
+            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        TrackThumbnail(
+            artworkUrl = track.effectiveArtworkUrl(),
+            showArtwork = showArtwork,
+            modifier = Modifier.size(40.dp),
+            cornerRadius = 10.dp,
         ) {
-            Column(Modifier.weight(1f).padding(end = 4.dp)) {
-                Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                track.artist?.takeIf(String::isNotBlank)?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            Icon(
+                painterResource(R.drawable.ic_music_note),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(track.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            track.artist?.takeIf(String::isNotBlank)?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            TextButton(onClick = onPlay, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) { Text(playLabel) }
-            if (onRemove != null && removeLabel != null) {
-                IsleIconButton(onClick = onRemove, modifier = Modifier.size(48.dp)) {
-                    Icon(
-                        painterResource(R.drawable.ic_close),
-                        contentDescription = removeLabel,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
+        }
+        Box {
+            IsleIconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
+                Icon(
+                    painterResource(R.drawable.ic_more_vert),
+                    contentDescription = stringResource(R.string.queue_item_actions),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_play_now)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_play), null) },
+                    onClick = { menuExpanded = false; onPlay() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_play_next)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_playlist_play), null) },
+                    onClick = { menuExpanded = false; onPlayNext() },
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.action_add_to_queue)) },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_queue_add), null) },
+                    onClick = { menuExpanded = false; onEnqueue() },
+                )
+                if (onRemove != null && removeLabel != null) {
+                    DropdownMenuItem(
+                        text = { Text(removeLabel, color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_close), null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { menuExpanded = false; onRemove() },
                     )
                 }
             }
@@ -817,22 +1159,21 @@ private fun MiniPlayer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
+                    TrackThumbnail(
+                        artworkUrl = track.effectiveArtworkUrl(),
+                        showArtwork = state.showArtwork,
                         modifier = Modifier.size(44.dp),
+                        cornerRadius = 12.dp,
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (state.isPlaying) {
-                                EqualizerBars(playing = true)
-                            } else {
-                                Icon(
-                                    painterResource(R.drawable.ic_music_note),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
+                        if (state.isPlaying) {
+                            EqualizerBars(playing = true)
+                        } else {
+                            Icon(
+                                painterResource(R.drawable.ic_music_note),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
                     }
 

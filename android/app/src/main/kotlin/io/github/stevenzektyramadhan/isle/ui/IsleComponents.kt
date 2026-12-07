@@ -1,10 +1,17 @@
 package io.github.stevenzektyramadhan.isle.ui
 
 import android.database.ContentObserver
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
+import io.github.stevenzektyramadhan.isle.data.ArtworkLoader
+import androidx.compose.runtime.produceState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -95,16 +102,22 @@ fun Modifier.pressScale(pressed: Boolean, motionAllowed: Boolean, targetScale: F
 }
 
 @Composable
-fun IsleIconButton(onClick: () -> Unit, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+fun IsleIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val motionAllowed = rememberMotionEnabled()
     IconButton(
         onClick = onClick,
+        enabled = enabled,
         interactionSource = interactionSource,
         modifier = modifier
             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-            .pressScale(pressed, motionAllowed, 0.90f),
+            .pressScale(pressed && enabled, motionAllowed, 0.90f),
         content = content,
     )
 }
@@ -288,16 +301,53 @@ fun SwitchRow(
 }
 
 @Composable
+fun TrackThumbnail(
+    artworkUrl: String?,
+    showArtwork: Boolean,
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 12.dp,
+    placeholder: @Composable () -> Unit,
+) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = artworkUrl, key2 = showArtwork) {
+        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl) else null
+    }
+    Surface(
+        shape = RoundedCornerShape(cornerRadius),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier,
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                placeholder()
+            }
+        }
+    }
+}
+
+@Composable
 fun TrackArtworkCard(
     playing: Boolean,
     sourceLabel: String?,
     modifier: Modifier = Modifier,
+    artworkUrl: String? = null,
+    showArtwork: Boolean = true,
 ) {
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = artworkUrl, key2 = showArtwork) {
+        value = if (showArtwork && !artworkUrl.isNullOrBlank()) ArtworkLoader.load(artworkUrl) else null
+    }
     val motionAllowed = rememberMotionEnabled()
     val primary = MaterialTheme.colorScheme.primary
     val subtleRing = IsleColors.artworkGroove
     val transition = rememberInfiniteTransition(label = "artwork-motion")
-    val spin = if (playing && motionAllowed) {
+    val spin = if (playing && motionAllowed && bitmap == null) {
         transition.animateFloat(
             initialValue = 0f,
             targetValue = 360f,
@@ -305,7 +355,7 @@ fun TrackArtworkCard(
             label = "vinyl-angle",
         )
     } else null
-    val wavePhase = if (playing && motionAllowed) {
+    val wavePhase = if (playing && motionAllowed && bitmap == null) {
         transition.animateFloat(
             initialValue = 0f,
             targetValue = (2 * PI).toFloat(),
@@ -327,53 +377,63 @@ fun TrackArtworkCard(
                 .fillMaxSize()
                 .background(cardBrush),
         ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val center = Offset(size.width / 2f, size.height / 2f)
-                val maxRadius = size.minDimension * 0.34f
+            val loaded = bitmap
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Canvas(Modifier.fillMaxSize()) {
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val maxRadius = size.minDimension * 0.34f
 
-                // Subtle organic vinyl rings without loud labels or neon glow
-                rotate(spin?.value ?: 0f, pivot = center) {
-                    listOf(1.0f, 0.80f, 0.60f, 0.40f).forEach { factor ->
-                        drawCircle(
-                            color = subtleRing,
-                            radius = maxRadius * factor,
-                            center = center,
-                            style = Stroke(width = 1.dp.toPx()),
+                    // Subtle organic vinyl rings without loud labels or neon glow
+                    rotate(spin?.value ?: 0f, pivot = center) {
+                        listOf(1.0f, 0.80f, 0.60f, 0.40f).forEach { factor ->
+                            drawCircle(
+                                color = subtleRing,
+                                radius = maxRadius * factor,
+                                center = center,
+                                style = Stroke(width = 1.dp.toPx()),
+                            )
+                        }
+                        drawArc(
+                            color = primary.copy(alpha = if (playing) 0.42f else 0.18f),
+                            startAngle = -35f,
+                            sweepAngle = 70f,
+                            useCenter = false,
+                            topLeft = Offset(center.x - maxRadius * 0.80f, center.y - maxRadius * 0.80f),
+                            size = androidx.compose.ui.geometry.Size(maxRadius * 1.60f, maxRadius * 1.60f),
+                            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round),
                         )
                     }
-                    drawArc(
-                        color = primary.copy(alpha = if (playing) 0.42f else 0.18f),
-                        startAngle = -35f,
-                        sweepAngle = 70f,
-                        useCenter = false,
-                        topLeft = Offset(center.x - maxRadius * 0.80f, center.y - maxRadius * 0.80f),
-                        size = androidx.compose.ui.geometry.Size(maxRadius * 1.60f, maxRadius * 1.60f),
-                        style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round),
-                    )
-                }
 
-                // Minimal tactile wave bars centered inside the vinyl core
-                val barCount = 5
-                val barSpacing = 6.dp.toPx()
-                val barWidth = 2.5.dp.toPx()
-                val totalWidth = (barCount - 1) * barSpacing
-                val phase = wavePhase?.value ?: 0.7f
-                val maxHalfHeight = maxRadius * 0.24f
-                for (i in 0 until barCount) {
-                    val x = center.x - totalWidth / 2f + i * barSpacing
-                    val amp = if (playing) {
-                        0.38f + 0.62f * ((sin(phase + i * 0.9f) + 1f) / 2f)
-                    } else {
-                        listOf(0.32f, 0.58f, 0.82f, 0.52f, 0.36f)[i]
+                    // Minimal tactile wave bars centered inside the vinyl core
+                    val barCount = 5
+                    val barSpacing = 6.dp.toPx()
+                    val barWidth = 2.5.dp.toPx()
+                    val totalWidth = (barCount - 1) * barSpacing
+                    val phase = wavePhase?.value ?: 0.7f
+                    val maxHalfHeight = maxRadius * 0.24f
+                    for (i in 0 until barCount) {
+                        val x = center.x - totalWidth / 2f + i * barSpacing
+                        val amp = if (playing) {
+                            0.38f + 0.62f * ((sin(phase + i * 0.9f) + 1f) / 2f)
+                        } else {
+                            listOf(0.32f, 0.58f, 0.82f, 0.52f, 0.36f)[i]
+                        }
+                        val half = maxHalfHeight * amp
+                        drawLine(
+                            color = primary.copy(alpha = if (playing) 0.88f else 0.5f),
+                            start = Offset(x, center.y - half),
+                            end = Offset(x, center.y + half),
+                            strokeWidth = barWidth,
+                            cap = StrokeCap.Round,
+                        )
                     }
-                    val half = maxHalfHeight * amp
-                    drawLine(
-                        color = primary.copy(alpha = if (playing) 0.88f else 0.5f),
-                        start = Offset(x, center.y - half),
-                        end = Offset(x, center.y + half),
-                        strokeWidth = barWidth,
-                        cap = StrokeCap.Round,
-                    )
                 }
             }
 
@@ -383,7 +443,7 @@ fun TrackArtworkCard(
                         .align(Alignment.BottomStart)
                         .padding(14.dp),
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.72f),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = if (loaded != null) 0.82f else 0.72f),
                 ) {
                     Text(
                         text = sourceLabel,

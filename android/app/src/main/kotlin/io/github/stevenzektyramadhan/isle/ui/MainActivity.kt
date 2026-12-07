@@ -37,10 +37,21 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import io.github.stevenzektyramadhan.isle.IsleApp
+import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.domain.SharedInput
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
+import io.github.stevenzektyramadhan.isle.model.PlayerStatus
+import io.github.stevenzektyramadhan.isle.model.TrackItem
+import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
 import io.github.stevenzektyramadhan.isle.player.PlayerEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val incomingSharedInput: MutableState<Pair<Int, String>?> = mutableStateOf(null)
@@ -64,6 +75,7 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             val playerState by playerViewModel.state.collectAsStateWithLifecycle()
+            val searchState by playerViewModel.searchState.collectAsStateWithLifecycle()
             var notificationPrompted by rememberSaveable { mutableStateOf(false) }
             LaunchedEffect(playerState.isLoading, playerState.isPlaying) {
                 if ((playerState.isLoading || playerState.isPlaying) && !notificationPrompted) {
@@ -131,8 +143,10 @@ class MainActivity : ComponentActivity() {
                             statusDismissed = dismissedStatusKey == statusKey,
                             player = playerState,
                         ),
+                        searchState = searchState,
+                        onClearSearch = playerViewModel::clearSearch,
                         onInputChange = { input = it },
-                        onSubmit = { submitCount++; dismissedStatusKey = ""; playerViewModel.submit(input) },
+                        onSubmit = { submitCount++; dismissedStatusKey = ""; playerViewModel.submitQueryOrUrl(input) },
                         onTogglePlayback = playerViewModel::togglePlayback,
                         onNext = { playerViewModel.dispatch(PlayerCommand.Next) },
                         onPrevious = { playerViewModel.dispatch(PlayerCommand.Previous) },
@@ -142,12 +156,7 @@ class MainActivity : ComponentActivity() {
                         updateNotice = { AppUpdateNotice(appUpdate, this@MainActivity, Modifier.fillMaxWidth()) },
                         onDismissStatus = { dismissedStatusKey = statusKey },
                         onCommand = playerViewModel::dispatch,
-                        onPlayTrack = { track ->
-                            input = track.originalUrl
-                            submitCount++
-                            dismissedStatusKey = ""
-                            playerViewModel.submit(track.originalUrl)
-                        },
+                        onPlayTrack = { track -> playerViewModel.dispatch(PlayerCommand.PlayTrack(track)) },
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
@@ -179,6 +188,7 @@ class MainActivity : ComponentActivity() {
                         SettingsScreen(
                             playerState = playerState,
                             appUpdate = appUpdate,
+                            onCommand = playerViewModel::dispatch,
                             onBack = { settingsOpen = false },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -218,11 +228,57 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+data class SearchUiState(
+    val query: String = "",
+    val isSearching: Boolean = false,
+    val results: List<TrackItem> = emptyList(),
+    val error: PlayerStatus? = null,
+)
+
 class PlayerViewModel(private val engine: PlayerEngine) : ViewModel() {
     val state = engine.state
+    private val mutableSearchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = mutableSearchState.asStateFlow()
+    private var searchJob: Job? = null
+
     fun dispatch(command: PlayerCommand) = engine.dispatch(command)
     fun submit(input: String) {
         engine.dispatch(PlayerCommand.SubmitInput(input))
+    }
+
+    fun submitQueryOrUrl(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.startsWith("spotify:")) {
+            clearSearch()
+            engine.dispatch(PlayerCommand.SubmitInput(trimmed))
+            return
+        }
+        searchJob?.cancel()
+        mutableSearchState.value = SearchUiState(query = trimmed, isSearching = true)
+        searchJob = viewModelScope.launch {
+            try {
+                val results = engine.searchTracks(trimmed, limit = 10)
+                mutableSearchState.value = SearchUiState(query = trimmed, isSearching = false, results = results)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: ExtractorError) {
+                val status = classifyPlayerStatus(error.message ?: "Extraction failed")
+                mutableSearchState.value = SearchUiState(query = trimmed, isSearching = false, error = status)
+            } catch (_: Exception) {
+                mutableSearchState.value = SearchUiState(
+                    query = trimmed,
+                    isSearching = false,
+                    error = classifyPlayerStatus("Extraction failed"),
+                )
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        mutableSearchState.value = SearchUiState()
     }
 
     fun togglePlayback() {

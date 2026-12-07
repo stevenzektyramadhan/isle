@@ -59,12 +59,15 @@ internal class PlaybackCoordinator(
         PlayerPreferences(store, scope, object : PlayerPreferences.Target {
             override fun restoreVolume(volume: Float) = applyVolume(volume)
             override fun restoreAutoplay(enabled: Boolean) = applyAutoplay(enabled)
+            override fun restoreAudioQuality(quality: AudioQuality) = applyAudioQuality(quality)
+            override fun restoreShowArtwork(enabled: Boolean) { mutableState.update { it.copy(showArtwork = enabled) } }
+            override fun restoreRepeatMode(mode: RepeatMode) { mutableState.update { it.copy(repeatMode = mode) } }
             override fun preferencesFailed(message: String) { mutableState.update { it.copy(preferencesError = message) } }
             override fun restoreLibrary(settings: PlayerSettings, session: Boolean, favorites: Boolean, history: Boolean) {
                 if (session) settings.session?.let { saved ->
                     queue.restore(saved.current, saved.queue)
                     restoredPosition = saved.positionSecs
-                    mutableState.update { it.copy(elapsedSecs = saved.positionSecs, durationSecs = saved.current?.durationSecs) }
+                    mutableState.update { it.copy(elapsedSecs = saved.positionSecs, elapsedMillis = saved.positionSecs * 1000L, durationSecs = saved.current?.durationSecs) }
                     publish(false, persist = false)
                 }
                 mutableState.update { it.copy(favorites = if (favorites) settings.favorites else it.favorites, listeningHistory = if (history) settings.listeningHistory else it.listeningHistory) }
@@ -76,6 +79,58 @@ internal class PlaybackCoordinator(
         if (preferences?.afterRestore { dispatch(command) } == true) return
         when (command) {
             is PlayerCommand.SubmitInput -> submit(command.input)
+            is PlayerCommand.PlayTrack -> playTracks(listOf(command.track))
+            is PlayerCommand.PlayNext -> {
+                if (queue.current == null && !state.value.isLoading) {
+                    playTracks(listOf(command.track))
+                } else {
+                    queue.playNext(command.track)
+                    invalidatePreparation()
+                    publish(state.value.isLoading)
+                    prepareNext()
+                }
+            }
+            is PlayerCommand.EnqueueTrack -> {
+                if (queue.current == null && !state.value.isLoading) {
+                    playTracks(listOf(command.track))
+                } else {
+                    val wasEmpty = queue.queue.isEmpty()
+                    queue.enqueue(command.track)
+                    if (wasEmpty) invalidatePreparation()
+                    publish(state.value.isLoading)
+                    prepareNext()
+                }
+            }
+            is PlayerCommand.PlayQueueItem -> {
+                val track = queue.playAt(command.index) ?: return
+                val current = invalidate()
+                playWhenReady = true
+                launchActivation(track, QueueManager.Origin.Manual, current)
+            }
+            PlayerCommand.ShuffleQueue -> {
+                if (queue.shuffleQueue()) {
+                    invalidatePreparation()
+                    publish(state.value.isLoading)
+                    prepareNext()
+                }
+            }
+            PlayerCommand.CycleRepeatMode -> {
+                val next = state.value.repeatMode.next()
+                mutableState.update { it.copy(repeatMode = next) }
+                preferences?.repeatMode(next)
+            }
+            is PlayerCommand.SetAudioQuality -> {
+                if (state.value.audioQuality != command.quality) {
+                    applyAudioQuality(command.quality)
+                    preferences?.audioQuality(command.quality)
+                }
+            }
+            is PlayerCommand.SetShowArtwork -> {
+                if (state.value.showArtwork != command.enabled) {
+                    mutableState.update { it.copy(showArtwork = command.enabled) }
+                    preferences?.showArtwork(command.enabled)
+                }
+            }
             PlayerCommand.Next -> advance(QueueManager.Origin.Manual)
             PlayerCommand.Previous -> {
                 queue.resetErrors()
@@ -108,7 +163,7 @@ internal class PlaybackCoordinator(
                 if (acceptsInstalled(installedGeneration) && duration != null && duration > 0) {
                     val seconds = command.seconds.coerceIn(0, duration)
                     output.seekTo(seconds)
-                    mutableState.update { it.copy(elapsedSecs = seconds) }
+                    mutableState.update { it.copy(elapsedSecs = seconds, elapsedMillis = seconds * 1000L) }
                     saveSession()
                 }
             }
@@ -138,13 +193,30 @@ internal class PlaybackCoordinator(
         if (!enabled && queue.current == null && state.value.isLoading) { invalidate(); halt("Autoplay disabled") }
     }
 
+    private fun applyAudioQuality(quality: AudioQuality) {
+        mutableState.update { it.copy(audioQuality = quality) }
+        invalidatePreparation()
+        prepareNext()
+    }
+
     fun progress(positionSecs: Long, durationSecs: Long?) {
+        val posMillis = positionSecs.coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L
+        val durMillis = durationSecs?.takeIf { it > 0 }?.coerceIn(1L, Long.MAX_VALUE / 1000L)?.times(1000L)
+        progressMillis(posMillis, durMillis)
+    }
+
+    fun progressMillis(positionMillis: Long, durationMillis: Long?) {
         if (!acceptsInstalled(installedGeneration)) return
-        val duration = durationSecs?.takeIf { it > 0 } ?: state.value.currentTrack?.durationSecs?.takeIf { it > 0 }
         if (restoredPosition != null) return
-        val position = positionSecs.coerceIn(0, duration ?: Long.MAX_VALUE)
-        val changed = state.value.elapsedSecs != position
-        mutableState.update { it.copy(elapsedSecs = position, durationSecs = duration) }
+        val durationSecs = durationMillis?.takeIf { it > 0 }?.div(1000L)
+            ?: state.value.currentTrack?.durationSecs?.takeIf { it > 0 }
+        val maxMillis = durationMillis?.takeIf { it > 0 }
+            ?: durationSecs?.times(1000L)
+            ?: Long.MAX_VALUE
+        val clampedMillis = positionMillis.coerceIn(0L, maxMillis)
+        val positionSecs = clampedMillis / 1000L
+        val changed = state.value.elapsedSecs != positionSecs
+        mutableState.update { it.copy(elapsedSecs = positionSecs, elapsedMillis = clampedMillis, durationSecs = durationSecs) }
         val now = nowMillis()
         if (changed && now - lastProgressSaveMillis >= 10_000L) saveSession(now)
     }
@@ -215,7 +287,7 @@ internal class PlaybackCoordinator(
         }
         val current = invalidate()
         if (nextOrigin == QueueManager.Origin.Manual) playWhenReady = true
-        val action = queue.advance(nextOrigin, state.value.autoplayEnabled)
+        val action = queue.advance(nextOrigin, state.value.autoplayEnabled, state.value.repeatMode)
         publish(true)
         job = scope.launch { handleAdvance(action, nextOrigin, current, prepared, radio) }
     }
@@ -246,7 +318,10 @@ internal class PlaybackCoordinator(
         installedGeneration = -1L
         retainedInstalledGeneration = null
         output.stop()
-        mutableState.update { it.copy(elapsedSecs = restoredPosition ?: 0, durationSecs = track.durationSecs?.takeIf { seconds -> seconds > 0 }) }
+        mutableState.update {
+            val secs = restoredPosition ?: 0
+            it.copy(elapsedSecs = secs, elapsedMillis = secs * 1000L, durationSecs = track.durationSecs?.takeIf { seconds -> seconds > 0 })
+        }
         pendingActivation = Activation(track, nextOrigin)
         origin = nextOrigin
         publish(true)
@@ -258,7 +333,7 @@ internal class PlaybackCoordinator(
                 prepared
             } else {
                 coroutineScope {
-                    val streamDeferred = async { extractor.resolveStream(track) }
+                    val streamDeferred = async { extractor.resolveStream(track, quality = state.value.audioQuality) }
                     output.connect()
                     if (current != generation) {
                         streamDeferred.cancel()
@@ -295,7 +370,15 @@ internal class PlaybackCoordinator(
             if (pendingInputGeneration != null) {
                 invalidate(); halt(null); restoredPosition = 0
             } else setPlaying(false)
-            pendingEndGeneration = null; cancelSleepTimer(); output.seekTo(0); mutableState.update { it.copy(elapsedSecs = 0) }; saveSession(); return
+            pendingEndGeneration = null; cancelSleepTimer(); output.seekTo(0); mutableState.update { it.copy(elapsedSecs = 0, elapsedMillis = 0L) }; saveSession(); return
+        }
+        if (pendingInputGeneration == null && !state.value.isLoading && state.value.repeatMode == RepeatMode.ONE) {
+            output.seekTo(0)
+            mutableState.update { it.copy(elapsedSecs = 0, elapsedMillis = 0L) }
+            playWhenReady = true
+            output.play(true)
+            saveSession()
+            return
         }
         if (pendingInputGeneration != null) pendingEndGeneration = current
         else if (!state.value.isLoading) {
@@ -338,7 +421,7 @@ internal class PlaybackCoordinator(
         publish(true, "Retrying playback…")
         job = scope.launch {
             try {
-                val stream = extractor.resolveStream(track, finalOnly = !fromNewPipe, skipNewPipe = fromNewPipe)
+                val stream = extractor.resolveStream(track, finalOnly = !fromNewPipe, skipNewPipe = fromNewPipe, quality = state.value.audioQuality)
                 if (retryGeneration != generation) return@launch
                 installedGeneration = retryGeneration
                 installedStrategy = stream.strategy
@@ -393,6 +476,7 @@ internal class PlaybackCoordinator(
     private fun prepareNext() {
         if (!state.value.isPlaying || state.value.isLoading) return
         val head = queue.queue.firstOrNull()
+        if (head == null && state.value.repeatMode != RepeatMode.OFF) return
         if (head == null && state.value.autoplayEnabled && !queue.autoplayFetched) {
             val anchor = queue.anchor ?: return
             if (prefetch?.isActive == true || preparedRadio?.first == anchor) return
@@ -408,7 +492,7 @@ internal class PlaybackCoordinator(
         val attempt = preparation.prepare(head, true) ?: return
         prefetch?.cancel()
         prefetch = scope.launch {
-            try { preparation.complete(attempt, extractor.resolveStream(attempt.track)) }
+            try { preparation.complete(attempt, extractor.resolveStream(attempt.track, quality = state.value.audioQuality)) }
             catch (_: ExtractorError) { preparation.fail(attempt); timing.prefetch(Timing.PrefetchOutcome.FAILURE) }
         }
     }
@@ -439,7 +523,7 @@ internal class PlaybackCoordinator(
         return "service:$causeName"
     }
 
-    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, durationSecs = null) }; publish(false, message, detail) }
+    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false, elapsedSecs = 0, elapsedMillis = 0L, durationSecs = null) }; publish(false, message, detail) }
     private fun publish(loading: Boolean, message: String? = null, detail: String? = null, persist: Boolean = true) {
         mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message, statusDetail = detail) }
         if (persist) saveSession()
