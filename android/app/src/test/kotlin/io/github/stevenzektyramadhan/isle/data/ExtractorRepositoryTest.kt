@@ -2,6 +2,7 @@ package io.github.stevenzektyramadhan.isle.data
 
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.Timing
+import io.github.stevenzektyramadhan.isle.model.AudioQuality
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.StreamInfo
 import kotlinx.coroutines.CancellationException
@@ -283,5 +284,23 @@ broken
         assertEquals(StreamStrategy.ANDROID_WEB, retried.strategy)
         assertEquals(listOf("android,web"), clients)
         assertNull(recovering.lastStreamDiagnostic)
+    }
+
+    @Test fun dataSaverUsesBoundedBitrateFormatAndSearchTracksReturnsMultipleResults() = runBlocking {
+        val formats = mutableListOf<String>()
+        val repository = ExtractorRepository { target, args ->
+            if ("-f" in args) {
+                formats.add(args[args.indexOf("-f") + 1])
+                """{"url":"https://8.8.8.8/audio"}"""
+            } else {
+                assertEquals("ytsearch5:lofi", target)
+                """{"id":"1","title":"One","url":"https://youtube.com/watch?v=1"}
+                {"id":"2","title":"Two","url":"https://youtube.com/watch?v=2"}"""
+            }
+        }
+        repository.resolveStream(anchor, quality = AudioQuality.DATA_SAVER)
+        assertTrue(formats.single().contains("abr<=80"))
+        val found = repository.searchTracks("lofi", limit = 5)
+        assertEquals(listOf("1", "2"), found.map { it.id })
     }
 }

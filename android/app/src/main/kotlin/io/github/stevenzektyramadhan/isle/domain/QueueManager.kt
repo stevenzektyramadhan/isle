@@ -1,6 +1,8 @@
 package io.github.stevenzektyramadhan.isle.domain
 
+import io.github.stevenzektyramadhan.isle.model.RepeatMode
 import io.github.stevenzektyramadhan.isle.model.TrackItem
+import kotlin.random.Random
 
 /** Synchronous queue/session state. The caller owns playback, lookup and stale-result cancellation. */
 class QueueManager {
@@ -60,6 +62,25 @@ class QueueManager {
 
     fun clearQueue() { upcoming.clear() }
 
+    fun playNext(track: TrackItem) { upcoming.addFirst(track) }
+    fun enqueue(track: TrackItem) { upcoming.addLast(track) }
+
+    fun playAt(index: Int): TrackItem? {
+        if (index !in upcoming.indices) return null
+        resetErrors()
+        current?.let(::pushHistory)
+        val selected = upcoming.removeAt(index)
+        return activate(selected)
+    }
+
+    fun shuffleQueue(random: Random = Random.Default): Boolean {
+        if (upcoming.size < 2) return false
+        val shuffled = upcoming.toMutableList().apply { shuffle(random) }
+        upcoming.clear()
+        upcoming.addAll(shuffled)
+        return true
+    }
+
     fun remove(index: Int): Boolean = if (index in upcoming.indices) { upcoming.removeAt(index); true } else false
     fun move(from: Int, to: Int): Boolean {
         if (from !in upcoming.indices || to !in upcoming.indices || from == to) return false
@@ -82,15 +103,27 @@ class QueueManager {
         return activate(previous)
     }
 
-    fun advance(origin: Origin, autoplayEnabled: Boolean): Advance {
+    fun advance(origin: Origin, autoplayEnabled: Boolean, repeatMode: RepeatMode = RepeatMode.OFF): Advance {
         when (origin) {
             Origin.Manual -> resetErrors()
-            is Origin.Automatic -> if (consecutiveErrors >= 3) return Advance.RepeatedErrors
+            is Origin.Automatic -> {
+                if (consecutiveErrors >= 3) return Advance.RepeatedErrors
+                val active = current
+                if (repeatMode == RepeatMode.ONE && active != null) {
+                    return Advance.Play(active, origin)
+                }
+            }
         }
         current?.let(::pushHistory)
         current = null
         val next = upcoming.removeFirstOrNull()
         if (next != null) return Advance.Play(activate(next), origin)
+        if (repeatMode == RepeatMode.ALL && past.isNotEmpty()) {
+            upcoming.addAll(past)
+            past.clear()
+            val restarted = upcoming.removeFirstOrNull()
+            if (restarted != null) return Advance.Play(activate(restarted), origin)
+        }
         val mixLoaded = origin is Origin.Automatic && origin.radioMixLoaded
         val sessionAnchor = anchor
         return if (!mixLoaded && autoplayEnabled && !autoplayFetched && sessionAnchor != null) {

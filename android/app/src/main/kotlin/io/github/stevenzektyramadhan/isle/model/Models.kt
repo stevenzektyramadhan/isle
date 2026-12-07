@@ -31,7 +31,46 @@ fun classifyPlayerStatus(message: String): PlayerStatus {
     return PlayerStatus(code, message)
 }
 
-data class TrackItem(val id: String, val title: String, val artist: String?, val originalUrl: String, val durationSecs: Long?)
+enum class AudioQuality { HIGH, DATA_SAVER }
+
+enum class RepeatMode {
+    OFF,
+    ALL,
+    ONE;
+
+    fun next(): RepeatMode = when (this) {
+        OFF -> ALL
+        ALL -> ONE
+        ONE -> OFF
+    }
+}
+
+data class TrackItem(
+    val id: String,
+    val title: String,
+    val artist: String?,
+    val originalUrl: String,
+    val durationSecs: Long?,
+    val artworkUrl: String? = null,
+)
+
+private val YOUTUBE_ID_REGEX = Regex("[A-Za-z0-9_-]{11}")
+
+fun TrackItem.effectiveArtworkUrl(): String? {
+    artworkUrl?.takeIf { it.isNotBlank() }?.let { return it }
+    val host = try {
+        java.net.URI(originalUrl).host?.lowercase(java.util.Locale.ROOT)?.trimEnd('.')
+    } catch (_: java.net.URISyntaxException) {
+        null
+    }
+    val isYouTube = host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true
+    return if (isYouTube && id.matches(YOUTUBE_ID_REGEX)) {
+        "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+    } else {
+        null
+    }
+}
+
 data class StreamInfo(val url: String, val userAgent: String?)
 data class SavedSession(val current: TrackItem?, val queue: List<TrackItem>, val positionSecs: Long)
 enum class SleepTimerPreset(val minutes: Long?) { MINUTES_15(15), MINUTES_30(30), MINUTES_45(45), MINUTES_60(60), END_OF_TRACK(null) }
@@ -55,12 +94,24 @@ data class PlayerState(
     val listeningHistory: List<TrackItem> = emptyList(),
     val sleepTimer: SleepTimerPreset? = null,
     val sleepTimerDeadlineMillis: Long? = null,
+    val audioQuality: AudioQuality = AudioQuality.HIGH,
+    val showArtwork: Boolean = true,
+    val repeatMode: RepeatMode = RepeatMode.OFF,
+    val elapsedMillis: Long = 0L,
 ) {
     val status: PlayerStatus? get() = statusMessage?.let(::classifyPlayerStatus)
 }
 
 sealed interface PlayerCommand {
     data class SubmitInput(val input: String) : PlayerCommand
+    data class PlayTrack(val track: TrackItem) : PlayerCommand
+    data class PlayNext(val track: TrackItem) : PlayerCommand
+    data class EnqueueTrack(val track: TrackItem) : PlayerCommand
+    data class PlayQueueItem(val index: Int) : PlayerCommand
+    data object ShuffleQueue : PlayerCommand
+    data object CycleRepeatMode : PlayerCommand
+    data class SetAudioQuality(val quality: AudioQuality) : PlayerCommand
+    data class SetShowArtwork(val enabled: Boolean) : PlayerCommand
     data object TogglePlayPause : PlayerCommand
     data object Stop : PlayerCommand
     data object Next : PlayerCommand

@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Isle</string>
+    <string name="app_name">BeLagu</string>
     <string name="status_engine_not_ready_title">Mesin pemutar belum siap</string>
     <string name="status_engine_not_ready_message">Komponen yt-dlp tidak tersedia. Coba perbarui di Pengaturan.</string>
     <string name="status_timeout_title">Koneksi habis waktu</string>
@@ -13,7 +13,7 @@
     <string name="status_playback_failed_title">Gagal memutar</string>
     <string name="status_playback_failed_message">Lagu tidak bisa dimuat sekarang.</string>
     <string name="status_background_required_title">Pemutaran terhenti</string>
-    <string name="status_background_required_message">Biarkan Isle tetap terbuka saat memuat lagu, lalu coba lagi.</string>
+    <string name="status_background_required_message">Biarkan BeLagu tetap terbuka saat memuat lagu, lalu coba lagi.</string>
     <string name="status_generic_title">Terjadi masalah</string>
     <string name="status_autoplay_stopped_title">Putar otomatis berhenti</string>
     <string name="status_autoplay_stopped_message">Tidak ada lagu lain untuk diputar.</string>
@@ -29,7 +29,7 @@
     <string name="settings">Pengaturan</string>
     <string name="queue">Antrean</string>
     <string name="volume">Volume</string>
-    <string name="home_title">Isle</string>
+    <string name="home_title">BeLagu</string>
     <string name="home_search_placeholder">Cari lagu atau tempel tautan</string>
     <string name="home_clear">Hapus pencarian</string>
     <string name="home_paste">Tempel dari clipboard</string>
@@ -83,8 +83,8 @@
     <string name="sleep_timer_cancel">Batalkan timer tidur</string>
     <string name="autoplay">Putar otomatis</string>
     <string name="autoplay_description">Lanjutkan dengan lagu serupa saat antrean habis</string>
-    <string name="update_available">Isle %1$s tersedia</string>
-    <string name="update_description">Unduh dan pasang versi terbaru langsung dari Isle.</string>
+    <string name="update_available">BeLagu %1$s tersedia</string>
+    <string name="update_description">Unduh dan pasang versi terbaru langsung dari BeLagu.</string>
     <string name="update_description_browser">Buka halaman rilis untuk mengunduh dan memasangnya.</string>
     <string name="update_action">Perbarui</string>
     <string name="update_later">Nanti</string>
@@ -93,7 +93,7 @@
     <string name="update_downloading_percent">Mengunduh pembaruan… %1$d%%</string>
     <string name="update_ready_to_install">Pembaruan selesai diunduh dan siap dipasang.</string>
     <string name="update_install_action">Pasang</string>
-    <string name="update_permission_needed">Izinkan Isle memasang aplikasi di Pengaturan, lalu kembali untuk melanjutkan.</string>
+    <string name="update_permission_needed">Izinkan BeLagu memasang aplikasi di Pengaturan, lalu kembali untuk melanjutkan.</string>
     <string name="update_allow_install">Izinkan &amp; Pasang</string>
     <string name="update_download_failed">Pembaruan gagal diunduh. Periksa koneksi atau buka di browser.</string>
     <string name="update_retry">Coba lagi</string>
@@ -114,7 +114,7 @@
     <string name="settings_about_section">Tentang</string>
     <string name="settings_update_section">Pembaruan aplikasi</string>
     <string name="settings_description">Pemutar audio ringan untuk menyetel musik dari pencarian, YouTube, dan Spotify. Tanpa akun.</string>
-    <string name="settings_check_isle_update">Cek pembaruan Isle</string>
+    <string name="settings_check_isle_update">Cek pembaruan BeLagu</string>
     <string name="settings_checking_isle">Memeriksa pembaruan…</string>
     <string name="settings_isle_up_to_date">Sudah memakai versi terbaru.</string>
     <string name="settings_isle_update_error">Pembaruan tidak dapat diperiksa. Periksa koneksi lalu coba lagi.</string>
@@ -131,4 +131,46 @@
     <string name="settings_ytdlp_last_checked">Terakhir diperiksa %1$s</string>
     <string name="settings_ytdlp_never_checked">Belum pernah diperiksa</string>
     <string name="settings_back">Kembali</string>
+    <!-- Search & Queue actions -->
+    <string name="search_results_title">Hasil untuk “%1$s”</string>
+    <string name="search_results_searching">Mencari…</string>
+    <string name="search_results_close">Tutup hasil</string>
+    <string name="action_play_now">Putar sekarang</string>
+    <string name="action_play_next">Putar berikutnya</string>
+    <string name="action_add_to_queue">Tambah ke antrean</string>
+    <string name="feedback_added_next">Diputar berikutnya: %1$s</string>
+    <string name="feedback_added_queue">Ditambahkan ke antrean: %1$s</string>
+    <string name="queue_shuffle">Acak</string>
+    <!-- Repeat & Shuffle -->
+    <string name="player_shuffle">Acak antrean</string>
+    <string name="player_repeat_off">Ulang mati</string>
+    <string name="player_repeat_all">Ulang semua</string>
+    <string name="player_repeat_one">Ulang satu lagu</string>
+    <!-- Lyrics -->
+    <string name="player_lyrics_toggle">Tampilkan atau sembunyikan lirik</string>
+    <string name="lyrics_loading">Memuat lirik…</string>
+    <string name="lyrics_empty">Lirik tidak ditemukan untuk lagu ini.</string>
+    <string name="lyrics_instrumental">Lagu instrumental</string>
+    <string name="lyrics_error">Gagal memuat lirik. Periksa koneksi Anda.</string>
+    <string name="lyrics_synced_hint">Ketuk: lompat · Tahan: pas-kan</string>
+    <string name="lyrics_offset_earlier">Percepat lirik 0,5 detik</string>
+    <string name="lyrics_offset_later">Lambatkan lirik 0,5 detik</string>
+    <string name="lyrics_offset_reset">%1$s · Reset</string>
+    <string name="lyrics_version_chip">v%1$d/%2$d</string>
+    <string name="lyrics_switch_version">Ganti versi timing lirik</string>
+    <!-- Playback Settings -->
+    <string name="settings_playback_section">Pemutaran</string>
+    <string name="settings_audio_quality">Kualitas audio</string>
+    <string name="settings_quality_high">Tinggi (~128 kbps)</string>
+    <string name="settings_quality_high_desc">Suara paling jernih (~58 MB/jam)</string>
+    <string name="settings_quality_saver">Hemat kuota (~50–70 kbps)</string>
+    <string name="settings_quality_saver_desc">Hemat sekitar separuh kuota seluler (~28 MB/jam)</string>
+    <string name="settings_show_artwork">Tampilkan sampul lagu</string>
+    <string name="settings_show_artwork_desc">Muat gambar sampul lagu alih-alih piringan vinyl minimalis</string>
+    <!-- UI Polish -->
+    <string name="player_utility_lyrics">Lirik</string>
+    <string name="player_utility_autoplay">Otomatis</string>
+    <string name="lyrics_sync_toggle">Sync</string>
+    <string name="settings_quality_high_short">Tinggi · 128k</string>
+    <string name="settings_quality_saver_short">Hemat · 64k</string>
 </resources>

@@ -1,12 +1,14 @@
 package io.github.stevenzektyramadhan.isle.data.extractor
 
 import io.github.stevenzektyramadhan.isle.model.TrackItem
+import kotlin.math.abs
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
@@ -14,7 +16,10 @@ internal object YouTubeSearch {
     private val http = SpotifyHttpClient()
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun searchFirst(query: String): TrackItem? {
+    suspend fun searchFirst(query: String): TrackItem? = search(query, limit = 1).firstOrNull()
+
+    suspend fun search(query: String, limit: Int = 10): List<TrackItem> {
+        val capped = limit.coerceAtLeast(1)
         val payload = buildJsonObject {
             putJsonObject("context") {
                 putJsonObject("client") {
@@ -26,16 +31,18 @@ internal object YouTubeSearch {
             put("params", "EgIQAQ==")
         }.toString()
         val body = http.postJson("https://www.youtube.com/youtubei/v1/search?prettyPrint=false", payload)
-        return parseSearchJson(body)
+        return parseSearchResults(body, capped)
     }
 
-    internal fun parseSearchJson(raw: String): TrackItem? {
+    internal fun parseSearchJson(raw: String): TrackItem? = parseSearchResults(raw, limit = 1).firstOrNull()
+
+    internal fun parseSearchResults(raw: String, limit: Int = 10): List<TrackItem> {
         val root = try {
             json.parseToJsonElement(raw) as? JsonObject
         } catch (_: IllegalArgumentException) {
             null
-        } ?: return null
-        return extractFirstVideo(root)
+        } ?: return emptyList()
+        return extractVideos(root, limit.coerceAtLeast(1))
     }
 
     internal fun parseFirstVideo(html: String): TrackItem? {
@@ -50,19 +57,20 @@ internal object YouTubeSearch {
         } catch (_: IllegalArgumentException) {
             null
         } ?: return null
-        return extractFirstVideo(root)
+        return extractVideos(root, 1).firstOrNull()
     }
 
-    private fun extractFirstVideo(root: JsonObject): TrackItem? {
-
+    private fun extractVideos(root: JsonObject, limit: Int): List<TrackItem> {
         val sections = root
             .obj("contents")
             ?.obj("twoColumnSearchResultsRenderer")
             ?.obj("primaryContents")
             ?.obj("sectionListRenderer")
             ?.arr("contents")
-            ?: return null
+            ?: return emptyList()
 
+        val results = mutableListOf<TrackItem>()
+        val seenIds = mutableSetOf<String>()
         for (section in sections) {
             val items = (section as? JsonObject)
                 ?.obj("itemSectionRenderer")
@@ -72,20 +80,43 @@ internal object YouTubeSearch {
                 val video = (item as? JsonObject)?.obj("videoRenderer") ?: continue
                 if (isLive(video)) continue
                 val id = video.str("videoId")?.takeIf { it.isNotEmpty() } ?: continue
+                if (!seenIds.add(id)) continue
                 val title = extractText(video.obj("title")) ?: continue
                 val artist = extractText(video.obj("ownerText"))
                     ?: extractText(video.obj("longBylineText"))
                 val durationSecs = parseDurationSecs(extractText(video.obj("lengthText"))) ?: continue
-                return TrackItem(
-                    id = id,
-                    title = title,
-                    artist = artist,
-                    originalUrl = "https://www.youtube.com/watch?v=$id",
-                    durationSecs = durationSecs,
+                val artworkUrl = extractThumbnailUrl(video.obj("thumbnail")?.arr("thumbnails"))
+                results.add(
+                    TrackItem(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        originalUrl = "https://www.youtube.com/watch?v=$id",
+                        durationSecs = durationSecs,
+                        artworkUrl = artworkUrl,
+                    ),
                 )
+                if (results.size >= limit) return results
             }
         }
-        return null
+        return results
+    }
+
+    private fun extractThumbnailUrl(thumbnails: JsonArray?): String? {
+        if (thumbnails == null || thumbnails.isEmpty()) return null
+        val candidates = thumbnails.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val url = obj.str("url")?.trim()?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                ?: return@mapNotNull null
+            val width = (obj["width"] as? JsonPrimitive)?.intOrNull
+            url to width
+        }
+        if (candidates.isEmpty()) return null
+        return candidates
+            .filter { it.second != null }
+            .minByOrNull { abs((it.second ?: 480) - 480) }
+            ?.first
+            ?: candidates.last().first
     }
 
     private fun isLive(video: JsonObject): Boolean {

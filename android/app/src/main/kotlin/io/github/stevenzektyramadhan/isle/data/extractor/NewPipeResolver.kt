@@ -1,16 +1,19 @@
 package io.github.stevenzektyramadhan.isle.data.extractor
 
+import io.github.stevenzektyramadhan.isle.model.AudioQuality
 import io.github.stevenzektyramadhan.isle.model.StreamInfo
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import java.io.IOException
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.Buffer
+import org.schabi.newpipe.extractor.Image
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -24,7 +27,7 @@ import org.schabi.newpipe.extractor.stream.StreamType
 internal object NewPipeResolver {
     private const val STREAM_CACHE_TTL_MS = 30_000L
 
-    private data class CachedStream(val url: String, val stream: StreamInfo, val cachedAtMs: Long)
+    private data class CachedStream(val url: String, val quality: AudioQuality, val stream: StreamInfo, val cachedAtMs: Long)
 
     private val lock = Any()
     private var cached: CachedStream? = null
@@ -33,25 +36,25 @@ internal object NewPipeResolver {
         NewPipe.init(NewPipeDownloader())
     }
 
-    suspend fun resolve(url: String): StreamInfo? {
-        takeCachedStream(url)?.let { return it }
+    suspend fun resolve(url: String, quality: AudioQuality = AudioQuality.HIGH): StreamInfo? {
+        takeCachedStream(url, quality)?.let { return it }
         return runInterruptible(Dispatchers.IO) {
             initialized
-            selectAudioStream(NewPipeStreamInfo.getInfo(url).audioStreams)
+            selectAudioStream(NewPipeStreamInfo.getInfo(url).audioStreams, quality)
                 ?.let { StreamInfo(it.content, null) }
         }
     }
 
-    suspend fun resolveTrack(url: String): TrackItem? = runInterruptible(Dispatchers.IO) {
+    suspend fun resolveTrack(url: String, quality: AudioQuality = AudioQuality.HIGH): TrackItem? = runInterruptible(Dispatchers.IO) {
         initialized
         val info = NewPipeStreamInfo.getInfo(url)
         if (info.streamType == StreamType.LIVE_STREAM || info.streamType == StreamType.AUDIO_LIVE_STREAM) return@runInterruptible null
         val id = info.id?.takeIf { it.isNotBlank() } ?: return@runInterruptible null
         val title = info.name?.takeIf { it.isNotBlank() } ?: return@runInterruptible null
         val canonicalUrl = info.url?.takeIf { it.isNotBlank() } ?: url
-        selectAudioStream(info.audioStreams)?.let { audio ->
+        selectAudioStream(info.audioStreams, quality)?.let { audio ->
             synchronized(lock) {
-                cached = CachedStream(canonicalUrl, StreamInfo(audio.content, null), System.nanoTime() / 1_000_000)
+                cached = CachedStream(canonicalUrl, quality, StreamInfo(audio.content, null), System.nanoTime() / 1_000_000)
             }
         }
         TrackItem(
@@ -60,23 +63,44 @@ internal object NewPipeResolver {
             artist = info.uploaderName?.takeIf { it.isNotBlank() },
             originalUrl = canonicalUrl,
             durationSecs = info.duration.takeIf { it > 0 },
+            artworkUrl = selectThumbnailUrl(info.thumbnails),
         )
     }
 
-    private fun takeCachedStream(url: String): StreamInfo? = synchronized(lock) {
+    private fun selectThumbnailUrl(thumbnails: List<Image>): String? {
+        val valid = thumbnails.filter { it.url.startsWith("https://") || it.url.startsWith("http://") }
+        if (valid.isEmpty()) return null
+        return valid.filter { it.width in 240..720 }
+            .minByOrNull { abs(it.width - 480) }
+            ?.url
+            ?: valid.filter { it.width > 0 }.minByOrNull { abs(it.width - 480) }?.url
+            ?: valid.first().url
+    }
+
+    private fun takeCachedStream(url: String, quality: AudioQuality): StreamInfo? = synchronized(lock) {
         val entry = cached ?: return@synchronized null
         cached = null
         val ageMs = (System.nanoTime() / 1_000_000) - entry.cachedAtMs
-        if (entry.url == url && ageMs in 0..STREAM_CACHE_TTL_MS) entry.stream else null
+        if (entry.url == url && entry.quality == quality && ageMs in 0..STREAM_CACHE_TTL_MS) entry.stream else null
     }
 
-    internal fun selectAudioStream(streams: List<AudioStream>): AudioStream? {
+    internal fun selectAudioStream(streams: List<AudioStream>, quality: AudioQuality = AudioQuality.HIGH): AudioStream? {
         val urlStreams = streams.filter { it.isUrl }
         val progressive = urlStreams.filter { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
         val pool = progressive.ifEmpty { urlStreams }
-        return pool.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.MP3 }
-            .maxByOrNull { it.averageBitrate }
-            ?: pool.maxByOrNull { it.averageBitrate }
+        return when (quality) {
+            AudioQuality.HIGH -> {
+                pool.filter { it.format == MediaFormat.M4A || it.format == MediaFormat.MP3 }
+                    .maxByOrNull { it.averageBitrate }
+                    ?: pool.maxByOrNull { it.averageBitrate }
+            }
+            AudioQuality.DATA_SAVER -> {
+                pool.filter { it.averageBitrate in 32..80 }
+                    .maxByOrNull { it.averageBitrate }
+                    ?: pool.filter { it.averageBitrate > 0 }.minByOrNull { it.averageBitrate }
+                    ?: pool.firstOrNull()
+            }
+        }
     }
 }
 

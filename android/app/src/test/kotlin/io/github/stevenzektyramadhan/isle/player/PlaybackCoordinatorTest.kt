@@ -19,6 +19,9 @@ class PlaybackCoordinatorTest {
         override suspend fun setSession(session: SavedSession?) { saved = saved.copy(session = session) }
         override suspend fun setFavorites(tracks: List<TrackItem>) { saved = saved.copy(favorites = tracks) }
         override suspend fun setListeningHistory(tracks: List<TrackItem>) { saved = saved.copy(listeningHistory = tracks) }
+        override suspend fun setAudioQuality(quality: AudioQuality) { saved = saved.copy(audioQuality = quality) }
+        override suspend fun setShowArtwork(enabled: Boolean) { saved = saved.copy(showArtwork = enabled) }
+        override suspend fun setRepeatMode(mode: RepeatMode) { saved = saved.copy(repeatMode = mode) }
     }
 
     @Test fun earlyFavoriteToggleMergesWithSavedLibrary() = runBlocking {
@@ -955,6 +958,81 @@ class PlaybackCoordinatorTest {
 
             coordinator.dispatch(PlayerCommand.PlayFavorites(99))
             assertEquals("r", coordinator.state.value.currentTrack?.id)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun playNextEnqueuePlayQueueItemShuffleRepeatAndSettingsCommandsWork() = runBlocking {
+        val a = TrackItem("a", "Alpha", "Artist", "https://youtube.com/watch?v=a", 10)
+        val b = TrackItem("b", "Beta", "Artist", "https://youtube.com/watch?v=b", 10)
+        val c = TrackItem("c", "Gamma", "Artist", "https://youtube.com/watch?v=c", 10)
+        val requestedFormats = mutableListOf<String>()
+        val source = ExtractorRepository { _, args ->
+            if ("-f" in args) {
+                requestedFormats.add(args[args.indexOf("-f") + 1])
+                """{"url":"https://8.8.8.8/stream"}"""
+            } else {
+                track("z", "Zeta")
+            }
+        }
+        val store = LibraryStore(PlayerSettings())
+        val output = Output()
+        val coordinator = io.github.stevenzektyramadhan.isle.player.PlaybackCoordinator(source, this, output, settings = store, timing = Timing({ 0L }, {}))
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.PlayTrack(a))
+            coordinator.settled()
+            coordinator.dispatch(PlayerCommand.EnqueueTrack(c))
+            coordinator.dispatch(PlayerCommand.PlayNext(b))
+            assertEquals(listOf("b", "c"), coordinator.state.value.queue.map { it.id })
+
+            coordinator.dispatch(PlayerCommand.PlayQueueItem(1))
+            coordinator.settled()
+            assertEquals("c", coordinator.state.value.currentTrack?.id)
+            assertEquals(listOf("b"), coordinator.state.value.queue.map { it.id })
+
+            coordinator.dispatch(PlayerCommand.CycleRepeatMode)
+            assertEquals(RepeatMode.ALL, coordinator.state.value.repeatMode)
+            coordinator.dispatch(PlayerCommand.CycleRepeatMode)
+            assertEquals(RepeatMode.ONE, coordinator.state.value.repeatMode)
+            val installsBeforeRepeat = output.installed.size
+            coordinator.progress(8, 10)
+            coordinator.ended(coordinator.generation)
+            assertEquals(installsBeforeRepeat, output.installed.size)
+            assertEquals(0L, coordinator.state.value.elapsedSecs)
+            assertTrue(output.playing)
+
+            coordinator.dispatch(PlayerCommand.SetAudioQuality(AudioQuality.DATA_SAVER))
+            coordinator.dispatch(PlayerCommand.SetShowArtwork(false))
+            assertEquals(AudioQuality.DATA_SAVER, coordinator.state.value.audioQuality)
+            assertFalse(coordinator.state.value.showArtwork)
+            coordinator.dispatch(PlayerCommand.Next)
+            coordinator.settled()
+            assertTrue(requestedFormats.last().contains("abr<=80"))
+            yield()
+            assertEquals(AudioQuality.DATA_SAVER, store.saved.audioQuality)
+            assertFalse(store.saved.showArtwork)
+            assertEquals(RepeatMode.ONE, store.saved.repeatMode)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun progressMillisUpdatesBothMillisAndSecsAndSyncsWithSeekAndStop() = runBlocking {
+        val output = Output()
+        val coordinator = PlaybackCoordinator(repository(), this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            coordinator.progressMillis(12_450L, 120_000L)
+            assertEquals(12_450L, coordinator.state.value.elapsedMillis)
+            assertEquals(12L, coordinator.state.value.elapsedSecs)
+            assertEquals(120L, coordinator.state.value.durationSecs)
+
+            coordinator.dispatch(PlayerCommand.SeekTo(30))
+            assertEquals(30_000L, coordinator.state.value.elapsedMillis)
+            assertEquals(30L, coordinator.state.value.elapsedSecs)
+
+            coordinator.dispatch(PlayerCommand.Stop)
+            assertEquals(0L, coordinator.state.value.elapsedMillis)
+            assertEquals(0L, coordinator.state.value.elapsedSecs)
         } finally { coordinator.release() }
     }
 }

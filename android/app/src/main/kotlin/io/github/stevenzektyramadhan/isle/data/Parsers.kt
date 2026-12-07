@@ -13,7 +13,8 @@ fun parseMetadataLine(line: String, urlField: String): TrackItem? {
     val title = text("title") ?: return null
     val url = text(urlField) ?: return null
     val duration = (obj["duration"] as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 }?.toLong()
-    return TrackItem(id, title, text("uploader"), url, duration)
+    val artwork = text("thumbnail")?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+    return TrackItem(id, title, text("uploader"), url, duration, artwork)
 }
 
 fun parseFlatPlaylistLine(line: String): TrackItem? = parseMetadataLine(line)?.copy(artist = null, durationSecs = null)

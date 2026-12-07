@@ -4,7 +4,9 @@ import io.github.stevenzektyramadhan.isle.domain.QueueManager
 import io.github.stevenzektyramadhan.isle.domain.QueueManager.Advance
 import io.github.stevenzektyramadhan.isle.domain.QueueManager.Origin
 import io.github.stevenzektyramadhan.isle.domain.QueueManager.Related
+import io.github.stevenzektyramadhan.isle.model.RepeatMode
 import io.github.stevenzektyramadhan.isle.model.TrackItem
+import kotlin.random.Random
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -107,5 +109,38 @@ class QueueManagerTest {
         q.activationFailed()
         q.acceptInput(listOf(c))
         assertEquals(listOf(a), q.history)
+    }
+
+    @Test fun playNextEnqueuePlayAtAndShuffleWorkAsExpected() {
+        val q = QueueManager()
+        val (a, b, c, d) = listOf(track("a"), track("b"), track("c"), track("d"))
+        q.acceptInput(listOf(a, b))
+        q.playNext(c)
+        q.enqueue(d)
+        assertEquals(listOf("c", "b", "d"), q.queue.map { it.id })
+
+        val jumped = q.playAt(1)
+        assertEquals("b", jumped?.id)
+        assertEquals(listOf("a"), q.history.map { it.id })
+        assertEquals(listOf("c", "d"), q.queue.map { it.id })
+        assertNull(q.playAt(99))
+
+        assertTrue(q.shuffleQueue(Random(42)))
+        assertEquals(setOf("c", "d"), q.queue.map { it.id }.toSet())
+        q.remove(0)
+        assertFalse(q.shuffleQueue(Random(42)))
+    }
+
+    @Test fun repeatOneAndRepeatAllControlAdvanceBehavior() {
+        val q = QueueManager()
+        val (a, b) = listOf(track("a"), track("b"))
+        q.acceptInput(listOf(a, b))
+        assertEquals(Advance.Play(a, Origin.Automatic()), q.advance(Origin.Automatic(), false, RepeatMode.ONE))
+        assertEquals("a", q.current?.id)
+        assertEquals(listOf("b"), q.queue.map { it.id })
+
+        assertEquals(Advance.Play(b, Origin.Manual), q.advance(Origin.Manual, false, RepeatMode.ALL))
+        assertEquals(Advance.Play(a, Origin.Automatic()), q.advance(Origin.Automatic(), false, RepeatMode.ALL))
+        assertEquals(listOf("b"), q.queue.map { it.id })
     }
 }

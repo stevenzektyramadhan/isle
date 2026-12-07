@@ -1,5 +1,6 @@
 package io.github.stevenzektyramadhan.isle.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
@@ -38,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
+import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -69,6 +72,21 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                val canShuffle = state.queue.size >= 2
+                IsleIconButton(
+                    onClick = { onCommand(PlayerCommand.ShuffleQueue) },
+                    enabled = canShuffle,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .alpha(if (canShuffle) 1f else 0.35f),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_shuffle),
+                        contentDescription = stringResource(R.string.queue_shuffle),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 TextButton(
                     onClick = { onCommand(PlayerCommand.ClearQueue) },
                     enabled = state.queue.isNotEmpty(),
@@ -96,11 +114,18 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        EqualizerBars(playing = state.isPlaying)
+                        TrackThumbnail(
+                            artworkUrl = track.effectiveArtworkUrl(),
+                            showArtwork = state.showArtwork,
+                            modifier = Modifier.size(40.dp),
+                            cornerRadius = 10.dp,
+                        ) {
+                            EqualizerBars(playing = state.isPlaying)
+                        }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 stringResource(R.string.queue_current),
@@ -122,6 +147,9 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                        if (state.showArtwork && !track.effectiveArtworkUrl().isNullOrBlank()) {
+                            EqualizerBars(playing = state.isPlaying)
                         }
                     }
                 }
@@ -152,14 +180,49 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                 LazyColumn(Modifier.weight(1f, fill = false)) {
                     itemsIndexed(state.queue) { index, item ->
                         var menuExpanded by remember { mutableStateOf(false) }
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            TrackRow(
-                                index = index + 1,
-                                title = item.title,
-                                artist = item.artist,
-                                duration = item.durationSecs?.let(::formatPlayerTime) ?: "--:--",
-                                modifier = Modifier.weight(1f),
-                            )
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 60.dp)
+                                .clickable { onCommand(PlayerCommand.PlayQueueItem(index)) }
+                                .padding(start = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            TrackThumbnail(
+                                artworkUrl = item.effectiveArtworkUrl(),
+                                showArtwork = state.showArtwork,
+                                modifier = Modifier.size(40.dp),
+                                cornerRadius = 10.dp,
+                            ) {
+                                Text(
+                                    text = "${index + 1}",
+                                    style = IsleTypography.tabularDuration,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    item.title,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val sub = listOfNotNull(
+                                    item.artist?.takeIf(String::isNotBlank),
+                                    item.durationSecs?.let(::formatPlayerTime),
+                                ).joinToString(" · ")
+                                if (sub.isNotEmpty()) {
+                                    Text(
+                                        sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                             Box {
                                 IsleIconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
                                     Icon(
@@ -174,6 +237,14 @@ fun QueueSheet(state: PlayerState, onCommand: (PlayerCommand) -> Unit, onClose: 
                                     onDismissRequest = { menuExpanded = false },
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.action_play_now)) },
+                                        leadingIcon = { Icon(painterResource(R.drawable.ic_play), null) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCommand(PlayerCommand.PlayQueueItem(index))
+                                        },
+                                    )
                                     DropdownMenuItem(
                                         text = { Text(stringResource(R.string.queue_move_up)) },
                                         enabled = index > 0,

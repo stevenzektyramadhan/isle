@@ -1,10 +1,19 @@
-# Isle Android build and distribution
+# BeLagu (Android) — Build and Distribution
 
-This guide covers the Android app under `android/`. The Android module targets SDK 36, supports `arm64-v8a` and `x86_64`, and compiles Kotlin and Java bytecode for JDK 17. Android release tags build signed APKs for both ABIs. Device behavior and live Spotify/autoplay have not been verified end to end.
+This guide covers **BeLagu**, the Android app under `android/` (formerly named *Isle*; its Android `applicationId` remains `io.github.stevenzektyramadhan.isle` for seamless upgrades from earlier Isle Android builds). The Android module targets SDK 36, supports `arm64-v8a` and `x86_64`, and compiles Kotlin and Java bytecode for JDK 17. Android release tags build signed APKs for both ABIs. Live Spotify resolution and end-to-end autoplay remain deferred for full cross-device verification.
+
+## Features
+
+- **Search results picker**: Search YouTube and pick from up to 10 results with **Play next** and **Add to queue** actions.
+- **Playback controls**: **Repeat** (`Off` / `All` / `One`), **Shuffle**, **Tap-to-play queue**, and **Autoplay**.
+- **Audio quality selector**: Switch between **High · 128k** and **Data saver · 64k**.
+- **Cover art with vinyl fallback**: Lightweight cover art loading alongside a **Show cover art** toggle for minimalist vinyl fallback.
+- **On-demand lyrics**: Synced and plain lyrics (`lrclib.net`) with tap-to-seek, hold-to-sync, per-track offset tuning, and candidate timing version switching.
+- **Library & utilities**: Favorites, listening history, persisted session restore, and sleep timer.
 
 ## Licensing
 
-The original Isle project is licensed under the MIT License in the repository root `LICENSE`. The Android app also includes NewPipe Extractor `v0.27.1` (`com.github.TeamNewPipe:NewPipeExtractor`), which is licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later). Because the Android app combines this library with Isle code, distribution of the combined Android app is subject to the GPL terms. The root `LICENSE` continues to describe the license for Isle's original code; it does not replace or relicense NewPipe Extractor, and the desktop project remains MIT-licensed.
+The original Isle project is licensed under the MIT License in the repository root `LICENSE`. The **BeLagu** Android app combines original Isle code with NewPipe Extractor `v0.27.1` (`com.github.TeamNewPipe:NewPipeExtractor`), which is licensed under the GNU General Public License, version 3 or any later version (GPL-3.0-or-later). Because the Android app combines this library with Isle code, distribution of the combined Android app is subject to the GPL terms. The root `LICENSE` continues to describe the license for Isle's original code; it does not replace or relicense NewPipe Extractor, and the desktop project remains MIT-licensed.
 
 NewPipe Extractor is developed by Team NewPipe. Preserve its copyright and license notices when redistributing the app, and provide recipients the GPL license text and the Corresponding Source for the distributed combined Android work as required by the GPL. For APK distribution, make the source available through the same download location as the APK or provide clear directions to equivalent source access, and keep it available as long as required by the GPL. The Corresponding Source includes the source and build/install scripts needed to generate, install, and run the distributed Android app. The canonical GPL-3.0 text is in [`LICENSE-GPL-3.0`](LICENSE-GPL-3.0), and NewPipe Extractor's source and notices are at [TeamNewPipe/NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor/tree/v0.27.1).
 

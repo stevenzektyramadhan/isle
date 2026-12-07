@@ -2,6 +2,7 @@ package io.github.stevenzektyramadhan.isle.player
 
 import android.content.Context
 import android.content.ComponentName
+import android.net.Uri
 import android.os.Looper
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -100,7 +101,7 @@ class PlayerEngine internal constructor(private val context: Context) {
                 progressJob?.cancel()
                 updateProgress()
                 if (isPlaying) progressJob = scope.launch {
-                    while (isActive) { delay(500); updateProgress() }
+                    while (isActive) { delay(200); updateProgress() }
                 }
             }
             override fun onEvents(player: Player, events: Player.Events) { updateProgress() }
@@ -130,13 +131,21 @@ class PlayerEngine internal constructor(private val context: Context) {
     }
 
     private fun updateProgress() {
-        coordinator.progress(player.currentPosition / 1000, player.duration.takeIf { it != C.TIME_UNSET && it > 0 }?.div(1000))
+        coordinator.progressMillis(player.currentPosition, player.duration.takeIf { it != C.TIME_UNSET && it > 0 })
     }
+
+    suspend fun searchTracks(query: String, limit: Int = 10): List<TrackItem> = extractor.searchTracks(query, limit)
 
     fun dispatch(command: PlayerCommand) {
         android.util.Log.i("IsleTrace", "command=${command::class.simpleName}")
         check(Looper.myLooper() == Looper.getMainLooper())
-        if ((command is PlayerCommand.SubmitInput || command is PlayerCommand.PlayFavorites) && visible && controller == null) {
+        val needsWarmup = command is PlayerCommand.SubmitInput ||
+            command is PlayerCommand.PlayFavorites ||
+            command is PlayerCommand.PlayTrack ||
+            command is PlayerCommand.PlayNext ||
+            command is PlayerCommand.EnqueueTrack ||
+            command is PlayerCommand.PlayQueueItem
+        if (needsWarmup && visible && controller == null) {
             scope.launch {
                 try { awaitSession() } catch (_: java.util.concurrent.ExecutionException) {}
             }
@@ -151,8 +160,16 @@ class PlayerEngine internal constructor(private val context: Context) {
         val factory = OkHttpHttpDataSource.Factory(streamClient)
         resolved.stream.userAgent?.let { factory.setUserAgent(it) }
         val mediaId = (++mediaSequence).toString()
+        val metadataBuilder = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artist)
+        if (state.value.showArtwork) {
+            track.effectiveArtworkUrl()
+                ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                ?.let { metadataBuilder.setArtworkUri(Uri.parse(it)) }
+        }
         val item = MediaItem.Builder().setMediaId(mediaId).setUri(resolved.stream.url)
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(track.title).setArtist(track.artist).build()).build()
+            .setMediaMetadata(metadataBuilder.build()).build()
         mediaGeneration = current
         recovery.start(track, current, mediaId, resolved.finalStrategy)
         player.setMediaSource(ProgressiveMediaSource.Factory(ChunkedHttpDataSource.Factory(factory)).createMediaSource(item))

@@ -17,6 +17,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 
 private const val STREAM_FORMAT = "ba[ext=m4a][protocol^=http]/ba[ext=mp3][protocol^=http]/ba[acodec^=vorbis][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
+private const val DATA_SAVER_STREAM_FORMAT = "ba[abr<=80][protocol^=http]/wa[protocol^=http]/ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
 
 enum class StreamStrategy(val clients: String) {
     NEWPIPE(""),
@@ -34,7 +35,7 @@ class ExtractorRepository private constructor(
     private val invocation: (suspend (String, List<String>) -> String)?,
     private val timing: Timing,
     private val spotify: SpotifyResolver = SpotifyResolver(),
-    private val newPipe: suspend (String) -> StreamInfo? = NewPipeResolver::resolve,
+    private val newPipe: suspend (String, AudioQuality) -> StreamInfo? = { url, quality -> NewPipeResolver.resolve(url, quality) },
     private val newPipeTrack: suspend (String) -> TrackItem? = NewPipeResolver::resolveTrack,
 ) {
     private constructor(context: Context, scope: CoroutineScope, available: BooleanArray) : this(scope.async<Unit>(Dispatchers.IO) {
@@ -64,11 +65,35 @@ class ExtractorRepository private constructor(
         newPipe: suspend (String) -> StreamInfo? = { null },
         newPipeTrack: suspend (String) -> TrackItem? = { null },
         invocation: suspend (String, List<String>) -> String,
-    ) : this(CompletableDeferred(Unit), { true }, invocation, timing, spotify, newPipe, newPipeTrack)
+    ) : this(CompletableDeferred(Unit), { true }, invocation, timing, spotify, { url, _ -> newPipe(url) }, newPipeTrack)
 
     suspend fun isAvailable(): Boolean { ready.await(); return availability() }
 
     suspend fun resolveInput(input: String): TrackItem = resolveInputs(input).first()
+
+    suspend fun searchTracks(query: String, limit: Int = 10): List<TrackItem> = timing.measure(Timing.Stage.METADATA) {
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) throw ExtractorError.EmptyInput
+            val capped = limit.coerceAtLeast(1)
+            if (invocation == null) {
+                try {
+                    val direct = YouTubeSearch.search(trimmed, capped)
+                    if (direct.isNotEmpty()) return@withContext direct
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Fall back to yt-dlp search if direct HTTP search fails.
+                }
+            }
+            run("ytsearch$capped:$trimmed", listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "-j"))
+                .lineSequence()
+                .mapNotNull(::parseMetadataLine)
+                .take(capped)
+                .toList()
+                .ifEmpty { throw ExtractorError.NoResults }
+        }
+    }
 
     private suspend fun searchFirstTrack(query: String): List<TrackItem> {
         if (invocation == null) {
@@ -123,7 +148,12 @@ class ExtractorRepository private constructor(
         }.take(50).toList().ifEmpty { throw ExtractorError.NoResults }
     }
 
-    suspend fun resolveStream(track: TrackItem, finalOnly: Boolean = false, skipNewPipe: Boolean = false): ResolvedStream {
+    suspend fun resolveStream(
+        track: TrackItem,
+        finalOnly: Boolean = false,
+        skipNewPipe: Boolean = false,
+        quality: AudioQuality = AudioQuality.HIGH,
+    ): ResolvedStream {
         lastStreamDiagnostic = null
         val diagnostics = mutableListOf<String>()
         try {
@@ -140,7 +170,7 @@ class ExtractorRepository private constructor(
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
             try {
-                val stream = newPipe(track.originalUrl)
+                val stream = newPipe(track.originalUrl, quality)
                 if (stream != null) {
                     outcome = Timing.Outcome.UNUSABLE_STREAM
                     withContext(Dispatchers.IO) { InputClassifier.validateStreamUrl(stream.url) }
@@ -158,7 +188,8 @@ class ExtractorRepository private constructor(
             }
             finally { timing.record(Timing.Stage.STREAM_NEWPIPE, outcome, started) }
         }
-        val common = listOf("-j", "-f", STREAM_FORMAT, "--no-playlist")
+        val formatSpec = if (quality == AudioQuality.DATA_SAVER) DATA_SAVER_STREAM_FORMAT else STREAM_FORMAT
+        val common = listOf("-j", "-f", formatSpec, "--no-playlist")
         var lastError: ExtractorError? = null
         // finalOnly is the one remaining strategy after an initial playback 403.
         val strategies = if (finalOnly) listOf(StreamStrategy.VISIONOS_DEFAULT) else listOf(StreamStrategy.ANDROID_WEB, StreamStrategy.VISIONOS_DEFAULT)

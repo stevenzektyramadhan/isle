@@ -4,6 +4,8 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import kotlinx.coroutines.*
+import io.github.stevenzektyramadhan.isle.model.AudioQuality
+import io.github.stevenzektyramadhan.isle.model.RepeatMode
 import io.github.stevenzektyramadhan.isle.model.SavedSession
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import org.junit.Assert.*
@@ -56,5 +58,33 @@ class DataStoreSettingsTest {
                 assertEquals(expected, DataStoreSettings(store).read().volume)
             }
         } finally { scope.coroutineContext[Job]!!.cancelAndJoin() }
+    }
+
+    @Test fun audioQualityShowArtworkRepeatModeAndTrackArtworkSurviveRestart() = runBlocking {
+        val file = temporary.root.resolve("extended.preferences_pb")
+        val track = TrackItem("id", "Title", "Artist", "https://youtube.com/watch?v=id", 42, "https://example.com/cover.jpg")
+        val firstScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val first = DataStoreSettings(PreferenceDataStoreFactory.create(scope = firstScope) { file })
+        try {
+            first.setAudioQuality(AudioQuality.DATA_SAVER)
+            first.setShowArtwork(false)
+            first.setRepeatMode(RepeatMode.ALL)
+            first.setFavorites(listOf(track))
+        } finally { firstScope.coroutineContext[Job]!!.cancelAndJoin() }
+
+        val secondScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val loaded = DataStoreSettings(PreferenceDataStoreFactory.create(scope = secondScope) { file }).read()
+            assertEquals(AudioQuality.DATA_SAVER, loaded.audioQuality)
+            assertFalse(loaded.showArtwork)
+            assertEquals(RepeatMode.ALL, loaded.repeatMode)
+            assertEquals(listOf(track), loaded.favorites)
+        } finally { secondScope.coroutineContext[Job]!!.cancelAndJoin() }
+    }
+
+    @Test fun decodesLegacyTrackJsonWithoutArtworkField() {
+        val legacyJson = """[{"id":"abc","title":"Song","artist":"Singer","url":"https://youtube.com/watch?v=abc","duration":120}]"""
+        val decoded = decodeTracks(legacyJson)
+        assertEquals(listOf(TrackItem("abc", "Song", "Singer", "https://youtube.com/watch?v=abc", 120, null)), decoded)
     }
 }
