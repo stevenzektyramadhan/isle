@@ -3,18 +3,39 @@ use crate::media_keys::MediaKeyManager;
 use crate::{
     extractor::{
         canonical_title, fetch_related_tracks, is_blocked_host, is_ytdlp_available,
-        private_aware_redirect_policy, resolve_input, resolve_stream_info, ExtractorError,
-        StreamInfo,
+        private_aware_redirect_policy, resolve_input_with_stream, resolve_stream_info,
+        ExtractorError, ResolvedInput, StreamInfo,
     },
     models::{AppConfig, AudioCommand, PlayerState, TrackItem},
 };
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io::{self, Read, Seek, SeekFrom},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc, Condvar, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
+
+pub type RepaintWake = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorkerEvent {
+    FullState(PlayerState),
+    Elapsed(u64),
+    DetectedBrowser(String),
+}
+
+type SubmitResult = (u64, Result<ResolvedInput, ExtractorError>);
+type RadioResult = (u64, Result<Vec<TrackItem>, ExtractorError>);
+
+const STREAM_CHUNK_BYTES: u64 = 512 * 1024;
+const READ_BUFFER_SIZE: usize = 64 * 1024;
+const PREFIX_CACHE_CAP: usize = 256 * 1024;
+const READ_AHEAD_BYTES: usize = 1024 * 1024;
+const SMALL_FORWARD_SKIP_MAX: u64 = 64 * 1024;
 
 const MAX_AUTOMATIC_FAILURES: u8 = 3;
 const MAX_HISTORY: usize = 200;
@@ -23,7 +44,7 @@ const MAX_HISTORY: usize = 200;
 // stalled range request/reconnect without capping the whole stream.
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
-const PREPARED_MAX_AGE: Duration = Duration::from_secs(60);
+const PREPARED_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 fn clamped_seek_position(position: Duration, duration_secs: Option<u64>) -> Duration {
     duration_secs.map_or(position, |secs| position.min(Duration::from_secs(secs)))
@@ -130,6 +151,7 @@ struct ActivationRequest {
     client: Option<reqwest::blocking::Client>,
     cookies_browser: Option<String>,
     prepared: Option<PreparedTrack>,
+    pre_resolved: Option<StreamInfo>,
 }
 
 enum ActivationResult {
@@ -197,7 +219,7 @@ fn open_stream_reader(
     if is_blocked_host(&info.url) {
         return Err(HttpRangeOpenError::PrivateHost);
     }
-    HttpRangeReader::open(client, info.url, info.user_agent)
+    HttpRangeReader::open_chunked(client, info.url, info.user_agent, STREAM_CHUNK_BYTES)
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +242,7 @@ struct HttpRangeReader {
     pos: u64,
     capability: StreamCapability,
     response_end: Option<u64>,
+    chunk_size: Option<u64>,
 }
 
 impl HttpRangeReader {
@@ -228,7 +251,7 @@ impl HttpRangeReader {
         url: String,
         user_agent: Option<String>,
     ) -> Result<Self, HttpRangeOpenError> {
-        let response = request_range(client, &url, user_agent.as_deref(), 0)?;
+        let response = request_range(client, &url, user_agent.as_deref(), 0, None)?;
         match response.status() {
             reqwest::StatusCode::PARTIAL_CONTENT => {
                 let range = content_range(&response, 0, None);
@@ -249,6 +272,7 @@ impl HttpRangeReader {
                         }
                     }),
                     response_end: range.map(|range| range.end),
+                    chunk_size: None,
                 })
             }
             reqwest::StatusCode::OK => Ok(Self {
@@ -259,9 +283,55 @@ impl HttpRangeReader {
                 pos: 0,
                 capability: StreamCapability::Streaming,
                 response_end: None,
+                chunk_size: None,
             }),
             _ => Err(HttpRangeOpenError::InvalidRange),
         }
+    }
+
+    fn open_chunked(
+        client: &reqwest::blocking::Client,
+        url: String,
+        user_agent: Option<String>,
+        chunk_size: u64,
+    ) -> Result<Self, HttpRangeOpenError> {
+        let initial_end = chunk_size.saturating_sub(1);
+        if let Ok(response) =
+            request_range(client, &url, user_agent.as_deref(), 0, Some(initial_end))
+        {
+            match response.status() {
+                reqwest::StatusCode::PARTIAL_CONTENT => {
+                    if let Some(range) = content_range(&response, 0, None) {
+                        return Ok(Self {
+                            client: client.clone(),
+                            url,
+                            user_agent,
+                            response,
+                            pos: 0,
+                            capability: StreamCapability::Seekable {
+                                total_len: range.total_len,
+                            },
+                            response_end: Some(range.end),
+                            chunk_size: Some(chunk_size),
+                        });
+                    }
+                }
+                reqwest::StatusCode::OK => {
+                    return Ok(Self {
+                        client: client.clone(),
+                        url,
+                        user_agent,
+                        response,
+                        pos: 0,
+                        capability: StreamCapability::Streaming,
+                        response_end: None,
+                        chunk_size: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Self::open(client, url, user_agent)
     }
 
     fn total_len(&self) -> Option<u64> {
@@ -290,8 +360,20 @@ impl HttpRangeReader {
 
     fn replace_response_at(&mut self, start: u64) -> io::Result<()> {
         let total_len = self.total_len().ok_or_else(non_seekable_error)?;
-        let response = request_range(&self.client, &self.url, self.user_agent.as_deref(), start)
-            .map_err(|error| io::Error::other(error.without_url()))?;
+        let end = self.chunk_size.map(|chunk| {
+            start
+                .saturating_add(chunk)
+                .saturating_sub(1)
+                .min(total_len.saturating_sub(1))
+        });
+        let response = request_range(
+            &self.client,
+            &self.url,
+            self.user_agent.as_deref(),
+            start,
+            end,
+        )
+        .map_err(|error| io::Error::other(error.without_url()))?;
         let range =
             content_range(&response, start, Some(total_len)).ok_or_else(invalid_range_error)?;
         self.response = response;
@@ -395,8 +477,13 @@ fn request_range(
     url: &str,
     user_agent: Option<&str>,
     start: u64,
+    end: Option<u64>,
 ) -> Result<reqwest::blocking::Response, reqwest::Error> {
-    let mut request = client.get(url).header("Range", format!("bytes={start}-"));
+    let range_header = match end {
+        Some(end) if end >= start => format!("bytes={start}-{end}"),
+        _ => format!("bytes={start}-"),
+    };
+    let mut request = client.get(url).header("Range", range_header);
     if let Some(user_agent) = user_agent {
         request = request.header("User-Agent", user_agent);
     }
@@ -438,9 +525,253 @@ fn declared_content_range(response: &reqwest::blocking::Response) -> Option<(u64
     ))
 }
 
-fn decode_stream(reader: HttpRangeReader) -> Option<Decoder<HttpRangeReader>> {
+struct ReadAheadState {
+    prefix_cache: Vec<u8>,
+    chunks: VecDeque<(u64, Vec<u8>)>,
+    buffered_bytes: usize,
+    fetch_pos: u64,
+    generation: u64,
+    active_generation: u64,
+    seek_request: Option<(u64, u64)>,
+    eof_at: Option<u64>,
+    last_error: Option<String>,
+    closed: bool,
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn wait_unpoisoned<'a, T>(
+    cvar: &Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    cvar.wait(guard)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ReadAheadReader {
+    pos: u64,
+    total_len: Option<u64>,
+    shared: Arc<(Mutex<ReadAheadState>, Condvar)>,
+}
+
+impl ReadAheadReader {
+    fn new<R: Read + Seek + Send + 'static>(mut inner: R, total_len: Option<u64>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(ReadAheadState {
+                prefix_cache: Vec::new(),
+                chunks: VecDeque::new(),
+                buffered_bytes: 0,
+                fetch_pos: 0,
+                generation: 0,
+                active_generation: 0,
+                seek_request: None,
+                eof_at: None,
+                last_error: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        std::thread::spawn(move || {
+            let (mutex, cvar) = &*worker_shared;
+            loop {
+                let (cur_gen, cur_pos, seek_target) = {
+                    let mut state = lock_unpoisoned(mutex);
+                    loop {
+                        if state.closed {
+                            return;
+                        }
+                        if let Some((gen_id, target)) = state.seek_request.take() {
+                            state.chunks.clear();
+                            state.buffered_bytes = 0;
+                            state.eof_at = None;
+                            state.last_error = None;
+                            break (gen_id, target, true);
+                        }
+                        if total_len.is_some_and(|len| state.fetch_pos >= len)
+                            && state.eof_at.is_none()
+                        {
+                            state.eof_at = Some(state.fetch_pos);
+                            cvar.notify_all();
+                        }
+                        let should_pause = state.buffered_bytes >= READ_AHEAD_BYTES
+                            || state.eof_at.is_some()
+                            || state.last_error.is_some()
+                            || state.active_generation != state.generation;
+                        if should_pause {
+                            state = wait_unpoisoned(cvar, state);
+                            continue;
+                        }
+                        break (state.active_generation, state.fetch_pos, false);
+                    }
+                };
+                if seek_target {
+                    let seek_res = inner.seek(SeekFrom::Start(cur_pos));
+                    let mut state = lock_unpoisoned(mutex);
+                    if state.closed {
+                        return;
+                    }
+                    if state.generation == cur_gen && state.seek_request.is_none() {
+                        state.active_generation = cur_gen;
+                        match seek_res {
+                            Ok(landed) => state.fetch_pos = landed,
+                            Err(err) => state.last_error = Some(err.to_string()),
+                        }
+                        cvar.notify_all();
+                    }
+                    continue;
+                }
+                let mut chunk = vec![0_u8; READ_BUFFER_SIZE];
+                let read_res = inner.read(&mut chunk);
+                let mut state = lock_unpoisoned(mutex);
+                if state.closed {
+                    return;
+                }
+                if state.seek_request.is_some() || state.generation != cur_gen {
+                    continue;
+                }
+                match read_res {
+                    Ok(0) => {
+                        state.eof_at = Some(cur_pos);
+                        cvar.notify_all();
+                    }
+                    Ok(count) => {
+                        chunk.truncate(count);
+                        if cur_pos == state.prefix_cache.len() as u64
+                            && state.prefix_cache.len() < PREFIX_CACHE_CAP
+                        {
+                            let take = count.min(PREFIX_CACHE_CAP - state.prefix_cache.len());
+                            state.prefix_cache.extend_from_slice(&chunk[..take]);
+                        }
+                        state.buffered_bytes += count;
+                        state.chunks.push_back((cur_pos, chunk));
+                        state.fetch_pos = cur_pos + count as u64;
+                        cvar.notify_all();
+                    }
+                    Err(err) => {
+                        state.last_error = Some(err.to_string());
+                        cvar.notify_all();
+                    }
+                }
+            }
+        });
+        Self {
+            pos: 0,
+            total_len,
+            shared,
+        }
+    }
+}
+
+impl Drop for ReadAheadReader {
+    fn drop(&mut self) {
+        let (mutex, cvar) = &*self.shared;
+        let mut state = lock_unpoisoned(mutex);
+        state.closed = true;
+        cvar.notify_all();
+    }
+}
+
+impl Read for ReadAheadReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.total_len.is_some_and(|len| self.pos >= len) {
+            return Ok(0);
+        }
+        let (mutex, cvar) = &*self.shared;
+        let mut state = lock_unpoisoned(mutex);
+        loop {
+            if self.pos < state.prefix_cache.len() as u64 {
+                let idx = self.pos as usize;
+                let copied = buf.len().min(state.prefix_cache.len() - idx);
+                buf[..copied].copy_from_slice(&state.prefix_cache[idx..idx + copied]);
+                self.pos += copied as u64;
+                return Ok(copied);
+            }
+            let mut popped = false;
+            while let Some((chunk_start, chunk)) = state.chunks.front() {
+                if chunk_start + chunk.len() as u64 <= self.pos {
+                    state.buffered_bytes = state.buffered_bytes.saturating_sub(chunk.len());
+                    state.chunks.pop_front();
+                    popped = true;
+                } else {
+                    break;
+                }
+            }
+            if popped {
+                cvar.notify_all();
+            }
+            if let Some((chunk_start, chunk)) = state.chunks.front() {
+                let chunk_start = *chunk_start;
+                let chunk_len = chunk.len();
+                if self.pos >= chunk_start && self.pos < chunk_start + chunk_len as u64 {
+                    let idx = (self.pos - chunk_start) as usize;
+                    let copied = buf.len().min(chunk_len - idx);
+                    buf[..copied].copy_from_slice(&chunk[idx..idx + copied]);
+                    self.pos += copied as u64;
+                    if self.pos == chunk_start + chunk_len as u64 {
+                        state.buffered_bytes = state.buffered_bytes.saturating_sub(chunk_len);
+                        state.chunks.pop_front();
+                    }
+                    if state.buffered_bytes < READ_AHEAD_BYTES {
+                        cvar.notify_all();
+                    }
+                    return Ok(copied);
+                }
+            }
+            if state.seek_request.is_some() || state.active_generation != state.generation {
+                state = wait_unpoisoned(cvar, state);
+                continue;
+            }
+            if state.eof_at.is_some_and(|eof| self.pos >= eof) {
+                return Ok(0);
+            }
+            if let Some(msg) = state.last_error.take() {
+                return Err(io::Error::other(msg));
+            }
+            if self.pos >= state.fetch_pos && self.pos - state.fetch_pos <= SMALL_FORWARD_SKIP_MAX {
+                cvar.notify_all();
+                state = wait_unpoisoned(cvar, state);
+                continue;
+            }
+            if self.total_len.is_none() {
+                return Err(non_seekable_error());
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.chunks.clear();
+            state.buffered_bytes = 0;
+            state.eof_at = None;
+            state.last_error = None;
+            state.seek_request = Some((state.generation, self.pos));
+            cvar.notify_all();
+            state = wait_unpoisoned(cvar, state);
+        }
+    }
+}
+
+impl Seek for ReadAheadReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let total_len = self.total_len.ok_or_else(non_seekable_error)?;
+        let target = match style {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(offset) => checked_relative_position(self.pos, offset)?,
+            SeekFrom::End(offset) => checked_relative_position(total_len, offset)?,
+        };
+        if target > total_len {
+            return Err(seek_error());
+        }
+        self.pos = target;
+        Ok(target)
+    }
+}
+
+fn decode_stream(reader: HttpRangeReader) -> Option<Decoder<ReadAheadReader>> {
     let total_len = reader.total_len();
-    let decoder = Decoder::builder().with_data(reader).with_hint("m4a");
+    let buffered = ReadAheadReader::new(reader, total_len);
+    let decoder = Decoder::builder().with_data(buffered).with_hint("m4a");
     match total_len {
         Some(total_len) => decoder
             .with_byte_len(total_len)
@@ -455,6 +786,7 @@ fn prepare_track(
     track: &TrackItem,
     client: Option<&reqwest::blocking::Client>,
     cookies_browser: Option<&str>,
+    pre_resolved: Option<StreamInfo>,
 ) -> Result<PreparedTrack, StartError> {
     let client = match client {
         Some(client) => client,
@@ -463,41 +795,70 @@ fn prepare_track(
             return Err(StartError::NoAudioDevice);
         }
     };
-    let mut resolved = resolve_stream_info(&track.original_url, cookies_browser);
-    if resolved.is_err() && !track.original_url.starts_with("ytsearch") {
-        eprintln!("[isle] Stream resolution failed; trying search fallback");
-        let fallback = format!("ytsearch1:{} Official Audio", track.title);
-        resolved = resolve_stream_info(&fallback, cookies_browser);
+    let mut detected_browser = None;
+    let mut reader = None;
+    let mut open_ms = 0_u128;
+    if let Some(info) = pre_resolved {
+        detected_browser = info.browser_used.clone();
+        let started = Instant::now();
+        match open_stream_reader(client, info) {
+            Ok(opened) => {
+                open_ms = started.elapsed().as_millis();
+                reader = Some(opened);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[isle] Pre-resolved HTTP Range connection failed: {}",
+                    err.without_url()
+                );
+            }
+        }
     }
-    let stream_info = match resolved {
-        Ok(info) => info,
-        Err(err) => {
-            eprintln!(
-                "[isle] Stream resolution failed: {}",
-                resolve_diagnostic(&err)
-            );
-            return Err(StartError::Resolve(err));
+    if reader.is_none() {
+        let mut resolved = resolve_stream_info(&track.original_url, cookies_browser);
+        if resolved.is_err() && !track.original_url.starts_with("ytsearch") {
+            eprintln!("[isle] Stream resolution failed; trying search fallback");
+            let fallback = format!("ytsearch1:{} Official Audio", track.title);
+            resolved = resolve_stream_info(&fallback, cookies_browser);
         }
-    };
-    let mut detected_browser = stream_info.browser_used.clone();
-    let mut reader = match open_stream_reader(client, stream_info) {
-        Ok(reader) => Some(reader),
-        Err(err) => {
-            eprintln!(
-                "[isle] Stream HTTP Range connection failed: {}",
-                err.without_url()
-            );
-            None
-        }
-    };
+        let stream_info = match resolved {
+            Ok(info) => info,
+            Err(err) => {
+                eprintln!(
+                    "[isle] Stream resolution failed: {}",
+                    resolve_diagnostic(&err)
+                );
+                return Err(StartError::Resolve(err));
+            }
+        };
+        detected_browser = stream_info.browser_used.clone();
+        let started = Instant::now();
+        reader = match open_stream_reader(client, stream_info) {
+            Ok(reader) => {
+                open_ms = started.elapsed().as_millis();
+                Some(reader)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[isle] Stream HTTP Range connection failed: {}",
+                    err.without_url()
+                );
+                None
+            }
+        };
+    }
     if reader.is_none() && !track.original_url.starts_with("ytsearch") {
         eprintln!("[isle] Initial HTTP range stream failed; trying search fallback");
         let fallback = format!("ytsearch1:{} Official Audio", track.title);
         match resolve_stream_info(&fallback, cookies_browser) {
             Ok(info) => {
                 detected_browser = info.browser_used.clone();
+                let started = Instant::now();
                 reader = match open_stream_reader(client, info) {
-                    Ok(reader) => Some(reader),
+                    Ok(reader) => {
+                        open_ms = started.elapsed().as_millis();
+                        Some(reader)
+                    }
                     Err(err) => {
                         eprintln!(
                             "[isle] Search fallback HTTP connection failed: {}",
@@ -514,6 +875,7 @@ fn prepare_track(
         }
     }
     let reader = reader.ok_or(StartError::HttpConnect)?;
+    let decode_started = Instant::now();
     let decoder = match decode_stream(reader) {
         Some(decoder) => decoder,
         None => {
@@ -521,6 +883,11 @@ fn prepare_track(
             return Err(StartError::Decode);
         }
     };
+    eprintln!(
+        "[isle] audio open_decode open_ms={} decode_ms={}",
+        open_ms,
+        decode_started.elapsed().as_millis()
+    );
     Ok(PreparedTrack {
         decoder: Box::new(decoder),
         detected_browser,
@@ -535,9 +902,17 @@ fn prepare_activation(request: ActivationRequest) -> ActivationResult {
         client,
         cookies_browser,
         prepared,
+        pre_resolved,
     } = request;
     match prepared.map_or_else(
-        || prepare_track(&track, client.as_ref(), cookies_browser.as_deref()),
+        || {
+            prepare_track(
+                &track,
+                client.as_ref(),
+                cookies_browser.as_deref(),
+                pre_resolved,
+            )
+        },
         Ok,
     ) {
         Ok(PreparedTrack {
@@ -565,7 +940,8 @@ struct Worker {
     autoplay_fetched: bool,
     sink: Option<Sink>,
     backend: Option<AudioBackend>,
-    state_tx: Sender<PlayerState>,
+    state_tx: Sender<WorkerEvent>,
+    repaint_wake: RepaintWake,
     consecutive_errors: u8,
     cookies_browser: Option<String>,
     activation_generation: u64,
@@ -573,6 +949,17 @@ struct Worker {
     activation_rx: Receiver<ActivationResult>,
     play_when_ready: bool,
     activation_pending: bool,
+    submit_generation: u64,
+    submit_pending: bool,
+    submit_tx: Sender<SubmitResult>,
+    submit_rx: Receiver<SubmitResult>,
+    radio_generation: u64,
+    radio_pending: bool,
+    radio_bg_attempted: bool,
+    pending_radio_advance: Option<ActivationOrigin>,
+    radio_job: Option<std::thread::JoinHandle<()>>,
+    radio_tx: Sender<RadioResult>,
+    radio_rx: Receiver<RadioResult>,
     preparation_generation: u64,
     preparation: Option<QueuedPreparation>,
     preparation_job: Option<std::thread::JoinHandle<()>>,
@@ -614,13 +1001,34 @@ fn start_error_message(error: &StartError) -> &'static str {
 }
 
 impl Worker {
+    fn wake_ui(&self) {
+        if let Some(wake) = self.repaint_wake.get() {
+            wake();
+        }
+    }
+
+    fn send_event(&self, event: WorkerEvent) -> bool {
+        let sent = self.state_tx.send(event).is_ok();
+        if sent {
+            self.wake_ui();
+        }
+        sent
+    }
+
     fn invalidate_preparation(&mut self) {
         self.preparation_generation = self.preparation_generation.wrapping_add(1);
         self.preparation = None;
     }
 
     fn prepare_next(&mut self) {
-        if !self.state.is_playing || self.backend.is_none() {
+        let allow_prefetch = self.state.elapsed_secs >= 2
+            || self
+                .state
+                .current_track
+                .as_ref()
+                .and_then(|t| t.duration_secs)
+                .is_some_and(|d| d <= 5);
+        if !self.state.is_playing || self.backend.is_none() || !allow_prefetch {
             return;
         }
         let Some(track) = self.state.queue.front().cloned() else {
@@ -633,7 +1041,7 @@ impl Worker {
         let cookies = self.cookies_browser.clone();
         let tx = self.preparation_tx.clone();
         self.preparation_job = Some(std::thread::spawn(move || {
-            let result = prepare_track(&track, client.as_ref(), cookies.as_deref());
+            let result = prepare_track(&track, client.as_ref(), cookies.as_deref(), None);
             let _ = tx.send((generation, result));
         }));
     }
@@ -709,6 +1117,7 @@ impl Worker {
         self.autoplay_played_ids.insert(track.id.clone());
         self.autoplay_played_titles
             .insert(canonical_title(&track.title));
+        self.pending_radio_advance = None;
         self.invalidate_preparation();
         self.invalidate_activation();
         if let Some(sink) = self.sink.take() {
@@ -720,7 +1129,7 @@ impl Worker {
         self.state.status_message = Some("Loading stream…".to_owned());
         self.play_when_ready = true;
         self.activation_pending = true;
-        let _ = self.state_tx.send(self.state.clone());
+        let _ = self.send_event(WorkerEvent::FullState(self.state.clone()));
         ActivationRequest {
             generation: self.activation_generation,
             origin,
@@ -728,6 +1137,7 @@ impl Worker {
             client: self.backend.as_ref().map(|backend| backend.client.clone()),
             cookies_browser: self.cookies_browser.clone(),
             prepared: None,
+            pre_resolved: None,
         }
     }
 
@@ -743,10 +1153,23 @@ impl Worker {
         });
     }
 
-    fn process_activation_results(&mut self) {
+    fn process_activation_results(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(result) = self.activation_rx.try_recv() {
+            changed = true;
             if let Some(request) = self.handle_activation_result(result) {
                 self.spawn_activation(request);
+            }
+        }
+        changed
+    }
+
+    fn commit_detected_browser(&mut self, detected_browser: Option<String>) {
+        if self.cookies_browser.is_none() {
+            if let Some(browser) = detected_browser {
+                eprintln!("[isle] Auto-detected usable browser cookie source");
+                self.cookies_browser = Some(browser.clone());
+                let _ = self.send_event(WorkerEvent::DetectedBrowser(browser));
             }
         }
     }
@@ -772,10 +1195,7 @@ impl Worker {
                 sink.append(decoder);
                 self.activation_pending = false;
                 self.sink = Some(sink);
-                if self.cookies_browser.is_none() && detected_browser.is_some() {
-                    eprintln!("[isle] Auto-detected usable browser cookie source");
-                    self.cookies_browser = detected_browser;
-                }
+                self.commit_detected_browser(detected_browser);
                 self.state.is_playing = self.play_when_ready;
                 self.consecutive_errors = 0;
                 self.state.status_message = None;
@@ -810,26 +1230,168 @@ impl Worker {
         }
     }
 
-    fn submit(&mut self, input: &str) {
+    fn invalidate_submit(&mut self) {
+        self.submit_generation = self.submit_generation.wrapping_add(1);
+        self.submit_pending = false;
+    }
+
+    fn schedule_submit(&mut self, input: &str) -> Option<(u64, String)> {
         self.invalidate_preparation();
         self.invalidate_activation();
+        self.invalidate_submit();
         self.consecutive_errors = 0;
+        if input.trim().is_empty() {
+            self.accept_input(Err(ExtractorError::EmptyInput));
+            return None;
+        }
+        self.submit_generation = self.submit_generation.wrapping_add(1);
+        self.submit_pending = true;
         self.state.status_message = Some(format!("Searching {input}…"));
-        let _ = self.state_tx.send(self.state.clone());
-        self.accept_input(resolve_input(input));
+        let _ = self.send_event(WorkerEvent::FullState(self.state.clone()));
+        Some((self.submit_generation, input.to_owned()))
+    }
+
+    fn submit(&mut self, input: &str) {
+        if let Some((generation, owned)) = self.schedule_submit(input) {
+            let submit_tx = self.submit_tx.clone();
+            std::thread::spawn(move || {
+                let result = resolve_input_with_stream(&owned);
+                let _ = submit_tx.send((generation, result));
+            });
+        }
+    }
+
+    fn process_submit_results(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((generation, result)) = self.submit_rx.try_recv() {
+            if generation == self.submit_generation && self.submit_pending {
+                self.submit_pending = false;
+                self.accept_resolved_input(result);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn invalidate_radio_lookup(&mut self) {
+        self.radio_generation = self.radio_generation.wrapping_add(1);
+        self.radio_pending = false;
+        self.pending_radio_advance = None;
+    }
+
+    fn reap_radio_job(&mut self) {
+        if self.radio_job.as_ref().is_some_and(|job| job.is_finished()) {
+            if let Some(job) = self.radio_job.take() {
+                if job.join().is_err() {
+                    self.radio_pending = false;
+                }
+            }
+        }
+    }
+
+    fn schedule_radio_lookup(&mut self) -> Option<(u64, TrackItem)> {
+        self.reap_radio_job();
+        if !self.state.is_playing
+            || !self.state.autoplay_enabled
+            || self.autoplay_fetched
+            || self.radio_bg_attempted
+            || self.radio_pending
+            || self.radio_job.is_some()
+            || self.state.queue.len() > 1
+        {
+            return None;
+        }
+        let anchor = self.autoplay_anchor.clone()?;
+        self.radio_bg_attempted = true;
+        self.radio_pending = true;
+        self.radio_generation = self.radio_generation.wrapping_add(1);
+        Some((self.radio_generation, anchor))
+    }
+
+    fn prepare_radio_mix(&mut self) {
+        let Some((generation, anchor)) = self.schedule_radio_lookup() else {
+            return;
+        };
+        let radio_tx = self.radio_tx.clone();
+        self.radio_job = Some(std::thread::spawn(move || {
+            let result = fetch_related_tracks(&anchor);
+            let _ = radio_tx.send((generation, result));
+        }));
+    }
+
+    fn process_radio_results(&mut self) -> bool {
+        self.reap_radio_job();
+        let mut changed = false;
+        while let Ok((generation, result)) = self.radio_rx.try_recv() {
+            if generation != self.radio_generation || !self.radio_pending {
+                continue;
+            }
+            self.radio_pending = false;
+            let pending_advance = self.pending_radio_advance.take();
+            changed = true;
+            match result {
+                Ok(related) => {
+                    self.autoplay_fetched = true;
+                    let queued_ids: HashSet<String> = self
+                        .state
+                        .queue
+                        .iter()
+                        .map(|track| track.id.clone())
+                        .collect();
+                    let fresh = related.into_iter().filter(|track| {
+                        !self.autoplay_played_ids.contains(&track.id)
+                            && !self
+                                .autoplay_played_titles
+                                .contains(&canonical_title(&track.title))
+                            && !queued_ids.contains(&track.id)
+                    });
+                    self.state.queue.extend(fresh);
+                    if let Some(origin) = pending_advance {
+                        self.advance(origin);
+                    }
+                }
+                Err(ExtractorError::NoResults) => {
+                    self.autoplay_fetched = true;
+                    if pending_advance.is_some() {
+                        self.sink = None;
+                        self.state.is_playing = false;
+                        self.state.elapsed_secs = 0;
+                        self.play_when_ready = false;
+                        self.state.status_message = Some("Autoplay exhausted".to_owned());
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[isle] Background autoplay lookup failed: {}",
+                        resolve_diagnostic(&error)
+                    );
+                    if pending_advance.is_some() {
+                        self.state.status_message =
+                            Some(format!("Autoplay: {}", submit_error_message(&error)));
+                        self.sink = None;
+                        self.state.is_playing = false;
+                        self.state.elapsed_secs = 0;
+                        self.play_when_ready = false;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn start_autoplay_session(&mut self, track: &TrackItem) {
+        self.invalidate_radio_lookup();
         self.autoplay_anchor = Some(track.clone());
         self.autoplay_played_ids.clear();
         self.autoplay_played_titles.clear();
         self.autoplay_fetched = false;
+        self.radio_bg_attempted = false;
     }
 
-    fn accept_input(&mut self, result: Result<Vec<TrackItem>, ExtractorError>) {
+    fn accept_resolved_input(&mut self, result: Result<ResolvedInput, ExtractorError>) {
         match result {
-            Ok(tracks) => {
-                let mut tracks = tracks.into_iter();
+            Ok(resolved) => {
+                let mut tracks = resolved.tracks.into_iter();
                 if let Some(track) = tracks.next() {
                     self.start_autoplay_session(&track);
                     if let Some(prev) = self.state.current_track.take() {
@@ -837,12 +1399,20 @@ impl Worker {
                     }
                     self.state.queue.clear();
                     self.state.queue.extend(tracks);
-                    let request = self.schedule_activation(track, ActivationOrigin::Manual);
+                    let mut request = self.schedule_activation(track, ActivationOrigin::Manual);
+                    request.pre_resolved = resolved.first_stream;
                     self.spawn_activation(request);
                 }
             }
             Err(error) => self.state.status_message = Some(submit_error_message(&error).to_owned()),
         }
+    }
+
+    fn accept_input(&mut self, result: Result<Vec<TrackItem>, ExtractorError>) {
+        self.accept_resolved_input(result.map(|tracks| ResolvedInput {
+            tracks,
+            first_stream: None,
+        }));
     }
 
     fn advance(&mut self, origin: ActivationOrigin) {
@@ -861,9 +1431,11 @@ impl Worker {
         fetch: impl FnOnce(&TrackItem) -> Result<Vec<TrackItem>, ExtractorError>,
     ) -> Option<ActivationRequest> {
         self.process_preparation_results();
+        self.process_radio_results();
         let (automatic, radio_mix_loaded) = match origin {
             ActivationOrigin::Automatic { radio_mix_loaded } => (true, radio_mix_loaded),
             ActivationOrigin::Manual => {
+                self.invalidate_submit();
                 self.consecutive_errors = 0;
                 (false, false)
             }
@@ -908,8 +1480,13 @@ impl Worker {
 
         if !radio_mix_loaded && self.state.autoplay_enabled && !self.autoplay_fetched {
             if let Some(last) = self.autoplay_anchor.clone() {
+                if self.radio_pending {
+                    self.state.status_message = Some("Loading radio mix…".to_owned());
+                    self.pending_radio_advance = Some(origin);
+                    return None;
+                }
                 self.state.status_message = Some("Loading radio mix…".to_owned());
-                let _ = self.state_tx.send(self.state.clone());
+                let _ = self.send_event(WorkerEvent::FullState(self.state.clone()));
                 match fetch(&last) {
                     Ok(related) => {
                         self.autoplay_fetched = true;
@@ -969,6 +1546,8 @@ impl Worker {
 
     fn schedule_previous(&mut self) -> Option<ActivationRequest> {
         self.consecutive_errors = 0;
+        self.pending_radio_advance = None;
+        self.invalidate_submit();
         self.invalidate_preparation();
         self.invalidate_activation();
         pop_previous(&mut self.state)
@@ -1001,6 +1580,8 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        self.invalidate_submit();
+        self.invalidate_radio_lookup();
         self.invalidate_preparation();
         self.invalidate_activation();
         if let Some(sink) = self.sink.take() {
@@ -1016,7 +1597,8 @@ impl Worker {
 
 pub fn spawn_audio_worker(
     initial_config: AppConfig,
-) -> (Sender<AudioCommand>, Receiver<PlayerState>) {
+    repaint_wake: RepaintWake,
+) -> (Sender<AudioCommand>, Receiver<WorkerEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (state_tx, state_rx) = mpsc::channel();
     #[cfg(not(windows))]
@@ -1026,11 +1608,10 @@ pub fn spawn_audio_worker(
         apply_volume(&mut state, initial_config.volume);
         state.autoplay_enabled = initial_config.autoplay_enabled;
         state.ytdlp_available = is_ytdlp_available();
-        if state_tx.send(state.clone()).is_err() {
-            return;
-        }
         let cookies_browser = initial_config.cookies_browser.clone();
         let (activation_tx, activation_rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let (radio_tx, radio_rx) = mpsc::channel();
         let (preparation_tx, preparation_rx) = mpsc::channel();
         let mut worker = Worker {
             state,
@@ -1041,6 +1622,7 @@ pub fn spawn_audio_worker(
             sink: None,
             backend: AudioBackend::new(),
             state_tx: state_tx.clone(),
+            repaint_wake,
             consecutive_errors: 0,
             cookies_browser,
             activation_generation: 0,
@@ -1048,31 +1630,86 @@ pub fn spawn_audio_worker(
             activation_rx,
             play_when_ready: false,
             activation_pending: false,
+            submit_generation: 0,
+            submit_pending: false,
+            submit_tx,
+            submit_rx,
+            radio_generation: 0,
+            radio_pending: false,
+            radio_bg_attempted: false,
+            pending_radio_advance: None,
+            radio_job: None,
+            radio_tx,
+            radio_rx,
             preparation_generation: 0,
             preparation: None,
             preparation_job: None,
             preparation_tx,
             preparation_rx,
         };
+        if !worker.send_event(WorkerEvent::FullState(worker.state.clone())) {
+            return;
+        }
         #[cfg(not(windows))]
         let mut media_keys = MediaKeyManager::new(media_tx);
         #[cfg(not(windows))]
         media_keys.sync_state(&worker.state);
-        let mut last_published_state = worker.state.clone();
+        let mut last_published_elapsed = worker.state.elapsed_secs;
+        #[cfg(not(windows))]
+        let mut last_media_track = worker.state.current_track.clone();
+        #[cfg(not(windows))]
+        let mut last_media_playing = worker.state.is_playing;
         let mut running = true;
         while running {
-            match cmd_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(AudioCommand::SubmitInput(input)) => worker.submit(&input),
+            let is_idle = !worker.state.is_playing
+                && !worker.activation_pending
+                && !worker.submit_pending
+                && !worker.radio_pending
+                && worker.preparation_job.is_none()
+                && worker.radio_job.is_none();
+            let recv_result = if is_idle {
+                cmd_rx
+                    .recv()
+                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                cmd_rx.recv_timeout(Duration::from_millis(200))
+            };
+            let mut state_changed = false;
+            match recv_result {
+                Ok(AudioCommand::SubmitInput(input)) => {
+                    worker.submit(&input);
+                    state_changed = true;
+                }
                 Ok(AudioCommand::PlayTrack(track)) => {
+                    worker.invalidate_submit();
                     worker.start_autoplay_session(&track);
                     worker.activate(track, ActivationOrigin::Manual);
+                    state_changed = true;
                 }
-                Ok(AudioCommand::TogglePlayPause) => worker.toggle(),
-                Ok(AudioCommand::Stop) => worker.stop(),
-                Ok(AudioCommand::NextTrack) => worker.advance(ActivationOrigin::Manual),
-                Ok(AudioCommand::PreviousTrack) => worker.previous(),
-                Ok(AudioCommand::SetVolume(volume)) => worker.set_volume(volume),
-                Ok(AudioCommand::SetAutoplay(enabled)) => worker.state.autoplay_enabled = enabled,
+                Ok(AudioCommand::TogglePlayPause) => {
+                    worker.toggle();
+                    state_changed = true;
+                }
+                Ok(AudioCommand::Stop) => {
+                    worker.stop();
+                    state_changed = true;
+                }
+                Ok(AudioCommand::NextTrack) => {
+                    worker.advance(ActivationOrigin::Manual);
+                    state_changed = true;
+                }
+                Ok(AudioCommand::PreviousTrack) => {
+                    worker.previous();
+                    state_changed = true;
+                }
+                Ok(AudioCommand::SetVolume(volume)) => {
+                    worker.set_volume(volume);
+                    state_changed = true;
+                }
+                Ok(AudioCommand::SetAutoplay(enabled)) => {
+                    worker.state.autoplay_enabled = enabled;
+                    state_changed = true;
+                }
                 Ok(AudioCommand::Seek(pos)) => {
                     let pos = clamped_seek_position(
                         pos,
@@ -1087,47 +1724,73 @@ pub fn spawn_audio_worker(
                             worker.state.elapsed_secs = pos.as_secs();
                         }
                     }
+                    state_changed = true;
                 }
-                Ok(AudioCommand::Enqueue(track)) => worker.state.queue.push_back(track),
-                Ok(AudioCommand::EnqueueBatch(tracks)) => worker.state.queue.extend(tracks),
-                Ok(AudioCommand::ClearQueue) => worker.clear_queue(),
+                Ok(AudioCommand::Enqueue(track)) => {
+                    worker.state.queue.push_back(track);
+                    state_changed = true;
+                }
+                Ok(AudioCommand::EnqueueBatch(tracks)) => {
+                    worker.state.queue.extend(tracks);
+                    state_changed = true;
+                }
+                Ok(AudioCommand::ClearQueue) => {
+                    worker.clear_queue();
+                    state_changed = true;
+                }
                 Ok(AudioCommand::ToggleWindowVisibility) => {}
                 Ok(AudioCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     worker.stop();
                     running = false;
+                    state_changed = true;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            worker.process_activation_results();
+            state_changed |= worker.process_submit_results();
+            state_changed |= worker.process_activation_results();
+            state_changed |= worker.process_radio_results();
             worker.process_preparation_results();
             if worker.state.is_playing {
                 if let Some(sink) = worker.sink.as_ref() {
                     worker.state.elapsed_secs = sink.get_pos().as_secs();
                 }
             }
-            let completed =
-                worker.state.is_playing && worker.sink.as_ref().is_some_and(Sink::empty);
+            let completed = worker.state.is_playing
+                && worker.pending_radio_advance.is_none()
+                && worker.sink.as_ref().is_some_and(Sink::empty);
             if completed {
                 worker.advance(ActivationOrigin::Automatic {
                     radio_mix_loaded: false,
                 });
+                state_changed = true;
             }
+            worker.prepare_radio_mix();
             worker.prepare_next();
-            if worker.state != last_published_state {
+            if state_changed {
                 #[cfg(not(windows))]
-                if media_state_changed(&last_published_state, &worker.state) {
+                if last_media_track != worker.state.current_track
+                    || last_media_playing != worker.state.is_playing
+                {
                     media_keys.sync_state(&worker.state);
+                    last_media_track = worker.state.current_track.clone();
+                    last_media_playing = worker.state.is_playing;
                 }
-                if state_tx.send(worker.state.clone()).is_err() {
+                if !worker.send_event(WorkerEvent::FullState(worker.state.clone())) {
                     break;
                 }
-                last_published_state = worker.state.clone();
+                last_published_elapsed = worker.state.elapsed_secs;
+            } else if worker.state.elapsed_secs != last_published_elapsed {
+                if !worker.send_event(WorkerEvent::Elapsed(worker.state.elapsed_secs)) {
+                    break;
+                }
+                last_published_elapsed = worker.state.elapsed_secs;
             }
         }
     });
     (cmd_tx, state_rx)
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn media_state_changed(previous: &PlayerState, current: &PlayerState) -> bool {
     previous.current_track != current.current_track || previous.is_playing != current.is_playing
 }
@@ -1263,6 +1926,8 @@ mod tests {
     fn worker_with_tracks(consecutive_errors: u8, track_ids: &[&str]) -> Worker {
         let (state_tx, _state_rx) = mpsc::channel();
         let (activation_tx, activation_rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let (radio_tx, radio_rx) = mpsc::channel();
         let (preparation_tx, preparation_rx) = mpsc::channel();
         let mut state = PlayerState::default();
         state
@@ -1277,6 +1942,7 @@ mod tests {
             sink: None,
             backend: None,
             state_tx,
+            repaint_wake: Arc::new(OnceLock::new()),
             consecutive_errors,
             cookies_browser: None,
             activation_generation: 0,
@@ -1284,6 +1950,17 @@ mod tests {
             activation_rx,
             play_when_ready: false,
             activation_pending: false,
+            submit_generation: 0,
+            submit_pending: false,
+            submit_tx,
+            submit_rx,
+            radio_generation: 0,
+            radio_pending: false,
+            radio_bg_attempted: false,
+            pending_radio_advance: None,
+            radio_job: None,
+            radio_tx,
+            radio_rx,
             preparation_generation: 0,
             preparation: None,
             preparation_job: None,
@@ -1645,7 +2322,10 @@ mod tests {
 
     #[test]
     fn expired_or_failed_preparation_falls_back_to_activation() {
-        for (age, succeeds) in [(Duration::from_secs(61), true), (Duration::ZERO, false)] {
+        for (age, succeeds) in [
+            (PREPARED_MAX_AGE + Duration::from_secs(1), true),
+            (Duration::ZERO, false),
+        ] {
             let mut worker = worker_with_queue(0);
             let generation = queued_preparation(&mut worker, "next", age);
             let result = if succeeds {
@@ -1857,7 +2537,7 @@ mod tests {
     #[test]
     fn prepare_track_without_client_returns_no_audio_device() {
         assert!(matches!(
-            prepare_track(&track("current"), None, None),
+            prepare_track(&track("current"), None, None, None),
             Err(StartError::NoAudioDevice)
         ));
     }
@@ -2494,6 +3174,373 @@ mod tests {
         assert!(
             !target_hits.join().unwrap(),
             "the private target must not be reached"
+        );
+    }
+
+    #[test]
+    fn non_empty_submit_is_scheduled_asynchronously_and_stale_results_are_ignored() {
+        let mut worker = worker_with_queue(0);
+        let (first_gen, query) = worker.schedule_submit("first song").unwrap();
+        assert_eq!(query, "first song");
+        assert!(worker.submit_pending);
+        assert_eq!(
+            worker.state.status_message.as_deref(),
+            Some("Searching first song…")
+        );
+
+        let (second_gen, _) = worker.schedule_submit("second song").unwrap();
+        assert_ne!(first_gen, second_gen);
+
+        worker
+            .submit_tx
+            .send((
+                first_gen,
+                Ok(ResolvedInput {
+                    tracks: vec![track("stale-track")],
+                    first_stream: None,
+                }),
+            ))
+            .unwrap();
+        assert!(!worker.process_submit_results());
+        assert!(worker.submit_pending);
+        assert_eq!(worker.state.current_track, None);
+
+        worker
+            .submit_tx
+            .send((
+                second_gen,
+                Ok(ResolvedInput {
+                    tracks: vec![track("fresh-track")],
+                    first_stream: None,
+                }),
+            ))
+            .unwrap();
+        assert!(worker.process_submit_results());
+        assert!(!worker.submit_pending);
+        assert_eq!(
+            worker.state.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("fresh-track")
+        );
+    }
+
+    #[test]
+    fn background_radio_lookup_populates_queue_and_triggers_pending_advance() {
+        let mut worker = worker_with_tracks(0, &[]);
+        worker.state.is_playing = true;
+        worker.state.autoplay_enabled = true;
+        worker.autoplay_anchor = Some(track("anchor"));
+        worker.autoplay_played_ids.insert("anchor".to_owned());
+
+        let (gen_id, anchor) = worker.schedule_radio_lookup().unwrap();
+        assert_eq!(anchor.id, "anchor");
+        assert!(worker.radio_pending);
+        assert!(worker.schedule_radio_lookup().is_none());
+
+        assert!(worker
+            .schedule_advance(ActivationOrigin::Automatic {
+                radio_mix_loaded: false,
+            })
+            .is_none());
+        assert_eq!(
+            worker.state.status_message.as_deref(),
+            Some("Loading radio mix…")
+        );
+        assert!(worker.pending_radio_advance.is_some());
+
+        worker
+            .radio_tx
+            .send((
+                gen_id,
+                Ok(vec![track("anchor"), track("radio-1"), track("radio-2")]),
+            ))
+            .unwrap();
+        assert!(worker.process_radio_results());
+        assert!(worker.autoplay_fetched);
+        assert!(!worker.radio_pending);
+        assert_eq!(
+            worker.state.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("radio-1")
+        );
+        assert_eq!(
+            worker.state.queue.front().map(|t| t.id.as_str()),
+            Some("radio-2")
+        );
+    }
+
+    #[test]
+    fn background_radio_lookup_is_skipped_when_queue_has_multiple_tracks_and_does_not_retry_on_failure(
+    ) {
+        let mut worker = worker_with_tracks(0, &["one", "two"]);
+        worker.state.is_playing = true;
+        worker.state.autoplay_enabled = true;
+        worker.autoplay_anchor = Some(track("anchor"));
+        assert!(worker.schedule_radio_lookup().is_none());
+
+        worker.state.queue.pop_back();
+        let (gen_id, _) = worker.schedule_radio_lookup().unwrap();
+        worker
+            .radio_tx
+            .send((
+                gen_id,
+                Err(ExtractorError::SubprocessFailed("net".to_owned())),
+            ))
+            .unwrap();
+        assert!(worker.process_radio_results());
+        assert!(!worker.radio_pending);
+        assert!(worker.radio_bg_attempted);
+        assert!(worker.schedule_radio_lookup().is_none());
+    }
+
+    #[test]
+    fn detected_browser_emits_worker_event_once() {
+        let (state_tx, state_rx) = mpsc::channel();
+        let (activation_tx, activation_rx) = mpsc::channel();
+        let (submit_tx, submit_rx) = mpsc::channel();
+        let (radio_tx, radio_rx) = mpsc::channel();
+        let (preparation_tx, preparation_rx) = mpsc::channel();
+        let mut worker = Worker {
+            state: PlayerState::default(),
+            autoplay_anchor: None,
+            autoplay_played_ids: HashSet::new(),
+            autoplay_played_titles: HashSet::new(),
+            autoplay_fetched: false,
+            sink: None,
+            backend: None,
+            state_tx,
+            repaint_wake: Arc::new(OnceLock::new()),
+            consecutive_errors: 0,
+            cookies_browser: None,
+            activation_generation: 0,
+            activation_tx,
+            activation_rx,
+            play_when_ready: false,
+            activation_pending: false,
+            submit_generation: 0,
+            submit_pending: false,
+            submit_tx,
+            submit_rx,
+            radio_generation: 0,
+            radio_pending: false,
+            radio_bg_attempted: false,
+            pending_radio_advance: None,
+            radio_job: None,
+            radio_tx,
+            radio_rx,
+            preparation_generation: 0,
+            preparation: None,
+            preparation_job: None,
+            preparation_tx,
+            preparation_rx,
+        };
+        worker.commit_detected_browser(Some("firefox".to_owned()));
+        worker.commit_detected_browser(Some("chrome".to_owned()));
+        assert_eq!(worker.cookies_browser.as_deref(), Some("firefox"));
+        let events: Vec<_> = state_rx.try_iter().collect();
+        assert_eq!(
+            events,
+            vec![WorkerEvent::DetectedBrowser("firefox".to_owned())]
+        );
+    }
+
+    #[test]
+    fn send_event_invokes_repaint_wake_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut worker = worker_with_queue(0);
+        let (state_tx, state_rx) = mpsc::channel();
+        worker.state_tx = state_tx;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let _ = worker.repaint_wake.set(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        assert!(worker.send_event(WorkerEvent::FullState(worker.state.clone())));
+        assert!(worker.send_event(WorkerEvent::Elapsed(1)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(state_rx.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn background_radio_no_results_stops_playback_when_advance_is_pending() {
+        let mut worker = worker_with_tracks(0, &[]);
+        worker.state.is_playing = true;
+        worker.state.elapsed_secs = 42;
+        worker.play_when_ready = true;
+        worker.state.autoplay_enabled = true;
+        worker.autoplay_anchor = Some(track("anchor"));
+
+        let (gen_id, _) = worker.schedule_radio_lookup().unwrap();
+        assert!(worker
+            .schedule_advance(ActivationOrigin::Automatic {
+                radio_mix_loaded: false,
+            })
+            .is_none());
+        assert!(worker.pending_radio_advance.is_some());
+
+        worker
+            .radio_tx
+            .send((gen_id, Err(ExtractorError::NoResults)))
+            .unwrap();
+        assert!(worker.process_radio_results());
+        assert!(worker.autoplay_fetched);
+        assert!(!worker.state.is_playing);
+        assert_eq!(worker.state.elapsed_secs, 0);
+        assert!(!worker.play_when_ready);
+        assert_eq!(
+            worker.state.status_message.as_deref(),
+            Some("Autoplay exhausted")
+        );
+    }
+
+    struct CountingSeekReader {
+        data: Vec<u8>,
+        pos: u64,
+        seeks: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingSeekReader {
+        fn new(
+            data: Vec<u8>,
+        ) -> (
+            Self,
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let seeks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    data,
+                    pos: 0,
+                    seeks: seeks.clone(),
+                    reads: reads.clone(),
+                },
+                seeks,
+                reads,
+            )
+        }
+    }
+
+    impl Read for CountingSeekReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let idx = self.pos as usize;
+            if idx >= self.data.len() {
+                return Ok(0);
+            }
+            let count = buf.len().min(self.data.len() - idx);
+            buf[..count].copy_from_slice(&self.data[idx..idx + count]);
+            self.pos += count as u64;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountingSeekReader {
+        fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+            self.seeks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let target = match style {
+                SeekFrom::Start(offset) => offset,
+                SeekFrom::Current(offset) => checked_relative_position(self.pos, offset)?,
+                SeekFrom::End(offset) => checked_relative_position(self.data.len() as u64, offset)?,
+            };
+            self.pos = target;
+            Ok(target)
+        }
+    }
+
+    #[test]
+    fn read_ahead_reader_serves_prefix_and_buffered_seeks_without_reseeking_inner() {
+        let bytes: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let (inner, seeks, reads) = CountingSeekReader::new(bytes.clone());
+        let mut reader = ReadAheadReader::new(inner, Some(bytes.len() as u64));
+
+        let mut buf = [0_u8; 16];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, &bytes[..16]);
+
+        reader.seek(SeekFrom::Start(32 * 1024)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, &bytes[32 * 1024..32 * 1024 + 16]);
+
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, &bytes[..16]);
+
+        assert_eq!(seeks.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(reads.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn read_ahead_reader_delegates_far_seek_beyond_read_ahead() {
+        let bytes: Vec<u8> = (0..(4 * 1024 * 1024)).map(|i| (i % 241) as u8).collect();
+        let (inner, seeks, _) = CountingSeekReader::new(bytes.clone());
+        let mut reader = ReadAheadReader::new(inner, Some(bytes.len() as u64));
+
+        let mut buf = [0_u8; 8];
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, &bytes[..8]);
+
+        // Jump to 3 MiB (well past 1 MiB read-ahead + 64 KiB small-skip threshold):
+        reader.seek(SeekFrom::Start(3 * 1024 * 1024)).unwrap();
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, &bytes[3 * 1024 * 1024..3 * 1024 * 1024 + 8]);
+        assert!(seeks.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn read_ahead_reader_rejects_seek_when_stream_is_non_seekable() {
+        let (inner, _, _) = CountingSeekReader::new(b"abcdef".to_vec());
+        let mut reader = ReadAheadReader::new(inner, None);
+        let err = reader.seek(SeekFrom::Start(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn http_range_reader_chunked_requests_bounded_ranges_and_continues() {
+        let server = serve_http(vec![
+            TestResponse {
+                status: "206 Partial Content",
+                content_range: Some("bytes 0-2/6"),
+                body: b"abc",
+            },
+            TestResponse {
+                status: "206 Partial Content",
+                content_range: Some("bytes 3-5/6"),
+                body: b"def",
+            },
+        ]);
+        let client = test_client();
+        let mut reader =
+            HttpRangeReader::open_chunked(&client, server.url.clone(), None, 3).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        drop(reader);
+        assert_eq!(&out, b"abcdef");
+        assert_eq!(
+            server.finish(),
+            vec![Some("bytes=0-2".to_owned()), Some("bytes=3-5".to_owned()),]
+        );
+    }
+
+    #[test]
+    fn accept_resolved_input_forwards_pre_resolved_stream_to_activation() {
+        let mut worker = worker_with_queue(0);
+        worker.accept_resolved_input(Ok(ResolvedInput {
+            tracks: vec![track("vid1")],
+            first_stream: Some(StreamInfo {
+                url: "https://rr1.googlevideo.com/videoplayback?c=VISIONOS".to_owned(),
+                user_agent: Some("TestUA".to_owned()),
+                browser_used: None,
+            }),
+        }));
+        assert!(worker.activation_pending);
+        assert_eq!(
+            worker.state.current_track.as_ref().map(|t| t.id.as_str()),
+            Some("vid1")
         );
     }
 }

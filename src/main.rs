@@ -17,7 +17,8 @@ fn main() -> eframe::Result<()> {
         std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "Visual");
     }
     let config = config::load_config();
-    let (cmd_tx, state_rx) = audio::spawn_audio_worker(config.clone());
+    let repaint_wake: audio::RepaintWake = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (cmd_tx, state_rx) = audio::spawn_audio_worker(config.clone(), repaint_wake.clone());
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_decorations(false)
         .with_transparent(true)
@@ -40,6 +41,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Isle",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::IsleApp::new(cc, cmd_tx, state_rx, config)))),
+        Box::new(move |cc| {
+            let egui_ctx = cc.egui_ctx.clone();
+            let _ = repaint_wake.set(Box::new(move || egui_ctx.request_repaint()));
+            Ok(Box::new(ui::IsleApp::new(cc, cmd_tx, state_rx, config)))
+        }),
     )
 }

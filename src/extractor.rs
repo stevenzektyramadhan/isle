@@ -17,6 +17,23 @@ const FLAT_PLAYLIST_FORMAT: &str = "%(id)s:::%(title)s:::%(url)s";
 const STREAM_FORMAT: &str =
     "ba[ext=m4a][protocol^=http]/ba[ext=mp3][protocol^=http]/ba[acodec^=vorbis][protocol^=http]/ba[protocol^=http]/ba/b[protocol^=http]/b";
 const SPOTIFY_OEMBED_URL: &str = "https://open.spotify.com/oembed";
+const YOUTUBE_SEARCH_API_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
+
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> =
+    std::sync::OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::blocking::Client, ExtractorError> {
+    if let Some(client) = SHARED_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("Mozilla/5.0")
+        .timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(15))
+        .redirect(private_aware_redirect_policy())
+        .build()?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client))
+}
 const YTDLP_TIMEOUT: Duration = Duration::from_secs(30);
 const YTDLP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const YTDLP_BASE_ARGS: &[&str] = &[
@@ -223,12 +240,17 @@ fn ytdlp_program_for(executable_path: Option<&Path>, use_adjacent_windows_binary
 }
 
 pub fn resolve_input(raw: &str) -> Result<Vec<TrackItem>, ExtractorError> {
+    resolve_input_with_stream(raw).map(|resolved| resolved.tracks)
+}
+
+pub fn resolve_input_with_stream(raw: &str) -> Result<ResolvedInput, ExtractorError> {
     match classify_input(raw)? {
-        InputKind::SearchQuery(query) => resolve_search(&query),
-        InputKind::DirectUrl(url) => Ok(vec![resolve_metadata(&url)?]),
-        InputKind::YouTubePlaylist(url) => {
-            require_tracks(flat_tracks(&run_ytdlp(&playlist_flags(), &url)?))
-        }
+        InputKind::SearchQuery(query) => resolve_search_with_stream(&query),
+        InputKind::DirectUrl(url) => resolve_direct_with_stream(&url),
+        InputKind::YouTubePlaylist(url) => Ok(ResolvedInput {
+            tracks: require_tracks(flat_tracks(&run_ytdlp(&playlist_flags(), &url)?))?,
+            first_stream: None,
+        }),
         InputKind::SpotifyUrl(url) => resolve_spotify(&url),
     }
 }
@@ -242,10 +264,105 @@ pub struct StreamInfo {
     pub browser_used: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedInput {
+    pub tracks: Vec<TrackItem>,
+    pub first_stream: Option<StreamInfo>,
+}
+
 #[derive(serde::Deserialize)]
 struct YtdlpStreamJson {
     url: Option<String>,
     http_headers: Option<std::collections::HashMap<String, String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct YtdlpTrackJson {
+    id: Option<String>,
+    title: Option<String>,
+    uploader: Option<String>,
+    channel: Option<String>,
+    webpage_url: Option<String>,
+    duration: Option<f64>,
+    url: Option<String>,
+    http_headers: Option<std::collections::HashMap<String, String>>,
+}
+
+fn parse_track_from_json_record(data: &YtdlpTrackJson) -> Option<TrackItem> {
+    let id = data.id.as_deref()?.trim();
+    let title = data.title.as_deref()?.trim();
+    let webpage_url = data.webpage_url.as_deref()?.trim();
+    if id.is_empty()
+        || title.is_empty()
+        || !(webpage_url.starts_with("http://") || webpage_url.starts_with("https://"))
+    {
+        return None;
+    }
+    let clean_field = |raw: Option<&str>| {
+        raw.map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "NA")
+            .map(str::to_owned)
+    };
+    let artist =
+        clean_field(data.uploader.as_deref()).or_else(|| clean_field(data.channel.as_deref()));
+    let duration_secs = data
+        .duration
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        .map(|secs| secs.round() as u64);
+    Some(TrackItem {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        artist,
+        original_url: webpage_url.to_owned(),
+        duration_secs,
+    })
+}
+
+pub fn parse_track_metadata_json(raw: &str) -> Option<TrackItem> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(data) = serde_json::from_str::<YtdlpTrackJson>(trimmed) {
+                if let Some(track) = parse_track_from_json_record(&data) {
+                    return Some(track);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_resolved_track_json(raw: &str) -> Option<(TrackItem, StreamInfo)> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(mut data) = serde_json::from_str::<YtdlpTrackJson>(trimmed) {
+                let Some(track) = parse_track_from_json_record(&data) else {
+                    continue;
+                };
+                let Some(url) = data.url.take().filter(|u| !u.trim().is_empty()) else {
+                    continue;
+                };
+                if !is_usable_stream_url(&url) {
+                    continue;
+                }
+                let user_agent = data.http_headers.and_then(|mut headers| {
+                    headers
+                        .remove("User-Agent")
+                        .or_else(|| headers.remove("user-agent"))
+                });
+                return Some((
+                    track,
+                    StreamInfo {
+                        url,
+                        user_agent,
+                        browser_used: None,
+                    },
+                ));
+            }
+        }
+    }
+    None
 }
 
 pub fn parse_stream_json(raw: &str) -> Option<StreamInfo> {
@@ -508,6 +625,186 @@ fn fetch_related_tracks_with(
     require_tracks(tracks)
 }
 
+fn parse_duration_label(text: &str) -> Option<u64> {
+    let mut parts = text.trim().split(':').map(|part| part.parse::<u64>().ok());
+    let first = parts.next()??;
+    let second = parts.next()??;
+    match parts.next() {
+        None => Some(first * 60 + second),
+        Some(Some(third)) if parts.next().is_none() => Some(first * 3600 + second * 60 + third),
+        _ => None,
+    }
+}
+
+fn extract_yt_text(value: Option<&serde_json::Value>) -> Option<String> {
+    let obj = value?.as_object()?;
+    if let Some(simple) = obj
+        .get("simpleText")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(simple.to_owned());
+    }
+    let runs = obj.get("runs")?.as_array()?;
+    let joined: String = runs
+        .iter()
+        .filter_map(|item| item.get("text").and_then(|v| v.as_str()))
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn is_live_video_renderer(video: &serde_json::Value) -> bool {
+    let Some(badges) = video.get("badges").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    badges.iter().any(|badge| {
+        badge
+            .pointer("/metadataBadgeRenderer/style")
+            .and_then(|v| v.as_str())
+            .is_some_and(|style| style.to_ascii_uppercase().contains("LIVE"))
+    })
+}
+
+pub fn parse_youtube_search_json(raw: &str) -> Option<TrackItem> {
+    let root: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let sections = root
+        .pointer(
+            "/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents",
+        )?
+        .as_array()?;
+    for section in sections {
+        let Some(items) = section
+            .pointer("/itemSectionRenderer/contents")
+            .and_then(|v| v.as_array())
+        else {
+            continue;
+        };
+        for item in items {
+            let Some(video) = item.get("videoRenderer") else {
+                continue;
+            };
+            if is_live_video_renderer(video) {
+                continue;
+            }
+            let Some(id) = video
+                .get("videoId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(title) = extract_yt_text(video.get("title")) else {
+                continue;
+            };
+            let Some(duration_secs) = extract_yt_text(video.get("lengthText"))
+                .as_deref()
+                .and_then(parse_duration_label)
+            else {
+                continue;
+            };
+            let artist = extract_yt_text(video.get("ownerText"))
+                .or_else(|| extract_yt_text(video.get("longBylineText")));
+            return Some(TrackItem {
+                id: id.to_owned(),
+                title,
+                artist,
+                original_url: format!("https://www.youtube.com/watch?v={id}"),
+                duration_secs: Some(duration_secs),
+            });
+        }
+    }
+    None
+}
+
+fn resolve_search_http(query: &str) -> Result<TrackItem, ExtractorError> {
+    let started = Instant::now();
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20241120.01.00",
+            }
+        },
+        "query": query,
+        "params": "EgIQAQ=="
+    });
+    let result = shared_http_client()?
+        .post(YOUTUBE_SEARCH_API_URL)
+        .header("Content-Type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .and_then(reqwest::blocking::Response::text)
+        .map_err(ExtractorError::Http)
+        .and_then(|body| parse_youtube_search_json(&body).ok_or(ExtractorError::NoResults));
+    let outcome = match &result {
+        Ok(_) => "success",
+        Err(ExtractorError::NoResults) => "no_results",
+        Err(_) => "error",
+    };
+    eprintln!(
+        "[isle] extractor http_search outcome={outcome} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    result
+}
+
+fn resolve_search_with_stream(query: &str) -> Result<ResolvedInput, ExtractorError> {
+    if let Ok(track) = resolve_search_http(query) {
+        return Ok(ResolvedInput {
+            tracks: vec![track],
+            first_stream: None,
+        });
+    }
+    Ok(ResolvedInput {
+        tracks: resolve_search(query)?,
+        first_stream: None,
+    })
+}
+
+fn resolve_direct_with_stream(url: &str) -> Result<ResolvedInput, ExtractorError> {
+    let started = Instant::now();
+    let flags = primary_stream_flags();
+    let result = run_ytdlp(&flags, url);
+    let outcome = match &result {
+        Err(_) => "error",
+        Ok(output) => {
+            if parse_resolved_track_json(output).is_some() {
+                "success"
+            } else if parse_track_metadata_json(output).is_some() {
+                "metadata_only"
+            } else {
+                "fallback"
+            }
+        }
+    };
+    eprintln!(
+        "[isle] extractor single_pass_direct outcome={outcome} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    if let Ok(output) = result {
+        if let Some((track, stream)) = parse_resolved_track_json(&output) {
+            return Ok(ResolvedInput {
+                tracks: vec![track],
+                first_stream: Some(stream),
+            });
+        }
+        if let Some(track) = parse_track_metadata_json(&output) {
+            return Ok(ResolvedInput {
+                tracks: vec![track],
+                first_stream: None,
+            });
+        }
+    }
+    Ok(ResolvedInput {
+        tracks: vec![resolve_metadata(url)?],
+        first_stream: None,
+    })
+}
+
 fn resolve_search(query: &str) -> Result<Vec<TrackItem>, ExtractorError> {
     let started = Instant::now();
     let result = run_ytdlp(
@@ -546,12 +843,8 @@ fn resolve_metadata(target: &str) -> Result<TrackItem, ExtractorError> {
         .ok_or(ExtractorError::NoResults)
 }
 
-fn resolve_spotify(url: &str) -> Result<Vec<TrackItem>, ExtractorError> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Mozilla/5.0")
-        .timeout(Duration::from_secs(5))
-        .redirect(private_aware_redirect_policy())
-        .build()?;
+fn resolve_spotify(url: &str) -> Result<ResolvedInput, ExtractorError> {
+    let client = shared_http_client()?;
     if let Some((kind, id)) = parse_spotify_resource(url) {
         let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
         if let Ok(html) = client
@@ -561,7 +854,10 @@ fn resolve_spotify(url: &str) -> Result<Vec<TrackItem>, ExtractorError> {
             .and_then(reqwest::blocking::Response::text)
         {
             if let Some(tracks) = parse_spotify_embed_tracks(&html) {
-                return Ok(tracks);
+                return Ok(ResolvedInput {
+                    tracks,
+                    first_stream: None,
+                });
             }
         }
     }
@@ -571,7 +867,7 @@ fn resolve_spotify(url: &str) -> Result<Vec<TrackItem>, ExtractorError> {
         .send()?
         .error_for_status()?
         .text()?;
-    resolve_search(&parse_spotify_oembed_title(&json).ok_or(ExtractorError::NoResults)?)
+    resolve_search_with_stream(&parse_spotify_oembed_title(&json).ok_or(ExtractorError::NoResults)?)
 }
 
 pub fn parse_spotify_resource(url: &str) -> Option<(&str, &str)> {
@@ -1250,5 +1546,93 @@ mod tests {
             loopback
         ));
         assert!(!resolves_to_private_with("spotify:track:abc", loopback));
+    }
+
+    #[test]
+    fn parses_single_pass_track_json_with_stream_and_rejects_tvhtml5() {
+        let usable = r#"{"id":"vid123","title":"Yellow","uploader":"Coldplay","webpage_url":"https://www.youtube.com/watch?v=vid123","duration":266.7,"url":"https://rr1.googlevideo.com/videoplayback?c=VISIONOS","http_headers":{"User-Agent":"IsleUA/1.0"}}"#;
+        let (track, stream) =
+            parse_resolved_track_json(usable).expect("usable single-pass json should parse");
+        assert_eq!(track.id, "vid123");
+        assert_eq!(track.title, "Yellow");
+        assert_eq!(track.artist.as_deref(), Some("Coldplay"));
+        assert_eq!(track.original_url, "https://www.youtube.com/watch?v=vid123");
+        assert_eq!(track.duration_secs, Some(267));
+        assert_eq!(
+            stream.url,
+            "https://rr1.googlevideo.com/videoplayback?c=VISIONOS"
+        );
+        assert_eq!(stream.user_agent.as_deref(), Some("IsleUA/1.0"));
+
+        let tvhtml5 = r#"{"id":"vid123","title":"Yellow","channel":"Coldplay","webpage_url":"https://www.youtube.com/watch?v=vid123","duration":266.0,"url":"https://rr1.googlevideo.com/videoplayback?c=TVHTML5"}"#;
+        assert!(parse_resolved_track_json(tvhtml5).is_none());
+    }
+
+    #[test]
+    fn parses_track_metadata_json_even_without_usable_stream() {
+        let no_stream = r#"{"id":"vid123","title":"Yellow","uploader":"NA","channel":"Coldplay","webpage_url":"https://www.youtube.com/watch?v=vid123","duration":266.2,"url":"https://rr1.googlevideo.com/videoplayback?c=TVHTML5"}"#;
+        let track = parse_track_metadata_json(no_stream).expect("metadata should still parse");
+        assert_eq!(track.id, "vid123");
+        // Note: uploader is "NA", so parse_track_from_json_record only falls back if uploader is None;
+        // verify non-NA uploader fallback with None uploader:
+        let no_uploader = r#"{"id":"vid456","title":"Fix You","channel":"Coldplay","webpage_url":"https://www.youtube.com/watch?v=vid456","duration":295.0}"#;
+        let track2 = parse_track_metadata_json(no_uploader).expect("channel fallback should work");
+        assert_eq!(track2.artist.as_deref(), Some("Coldplay"));
+        assert_eq!(track2.duration_secs, Some(295));
+        assert_eq!(track.duration_secs, Some(266));
+    }
+
+    #[test]
+    fn parses_youtube_search_json_skipping_live_streams_and_parsing_durations() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "live1",
+                                                "title": { "runs": [{ "text": "Live Radio" }] },
+                                                "badges": [{ "metadataBadgeRenderer": { "style": "BADGE_STYLE_TYPE_LIVE_NOW" } }]
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "nodur",
+                                                "title": { "simpleText": "No Duration" }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "y8Kyi0WNg40",
+                                                "title": { "runs": [{ "text": "Yellow" }, { "text": " (Official)" }] },
+                                                "ownerText": { "runs": [{ "text": "Coldplay" }] },
+                                                "lengthText": { "simpleText": "4:27" }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let track = parse_youtube_search_json(&payload).expect("valid video should parse");
+        assert_eq!(track.id, "y8Kyi0WNg40");
+        assert_eq!(track.title, "Yellow (Official)");
+        assert_eq!(track.artist.as_deref(), Some("Coldplay"));
+        assert_eq!(
+            track.original_url,
+            "https://www.youtube.com/watch?v=y8Kyi0WNg40"
+        );
+        assert_eq!(track.duration_secs, Some(267));
+        assert_eq!(parse_duration_label("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_label("bad"), None);
     }
 }
