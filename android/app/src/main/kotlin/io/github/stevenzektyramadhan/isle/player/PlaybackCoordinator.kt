@@ -15,6 +15,7 @@ import java.util.Collections
 
 internal interface PlaybackOutput {
     suspend fun connect()
+    fun prepareTransition(track: TrackItem? = null) { stop() }
     fun install(track: TrackItem, stream: ResolvedStream, generation: Long)
     fun play(ready: Boolean)
     fun stop()
@@ -290,6 +291,9 @@ internal class PlaybackCoordinator(
         val current = invalidate()
         if (nextOrigin == QueueManager.Origin.Manual) playWhenReady = true
         val action = queue.advance(nextOrigin, state.value.autoplayEnabled, state.value.repeatMode)
+        if (playWhenReady && (action is QueueManager.Advance.Play || action is QueueManager.Advance.Fetch)) {
+            output.prepareTransition((action as? QueueManager.Advance.Play)?.track)
+        }
         publish(true)
         job = scope.launch { handleAdvance(action, nextOrigin, current, prepared, radio) }
     }
@@ -319,7 +323,7 @@ internal class PlaybackCoordinator(
     private suspend fun activate(track: TrackItem, nextOrigin: QueueManager.Origin, current: Long, prepared: ResolvedStream? = null) {
         installedGeneration = -1L
         retainedInstalledGeneration = null
-        output.stop()
+        if (playWhenReady) output.prepareTransition(track) else output.stop()
         val secs = restoredPosition ?: 0L
         mutablePosition.value = PlaybackPosition(secs * 1000L, track.durationSecs?.takeIf { seconds -> seconds > 0 })
         pendingActivation = Activation(track, nextOrigin)
@@ -418,6 +422,7 @@ internal class PlaybackCoordinator(
         val fromNewPipe = installedStrategy == StreamStrategy.NEWPIPE
         job?.cancel()
         pendingActivation = Activation(track, origin)
+        if (playWhenReady) output.prepareTransition(track)
         publish(true, "Retrying playback…")
         job = scope.launch {
             try {
@@ -453,7 +458,7 @@ internal class PlaybackCoordinator(
     private fun setPlaying(ready: Boolean) {
         intentVersion++
         playWhenReady = ready
-        if (ready && restoredPosition != null && installedGeneration < 0 && queue.current != null) {
+        if (ready && !state.value.isLoading && installedGeneration < 0 && queue.current != null) {
             val track = queue.current ?: return
             val current = invalidate(keepRestoredPosition = true)
             launchActivation(track, QueueManager.Origin.Manual, current)

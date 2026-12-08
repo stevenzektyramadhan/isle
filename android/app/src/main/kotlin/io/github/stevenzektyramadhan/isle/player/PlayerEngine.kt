@@ -53,7 +53,10 @@ class PlayerEngine internal constructor(private val context: Context) {
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         .setHandleAudioBecomingNoisy(true)
         .build()
-    val sessionPlayer: Player = SessionPlayer(player, ::dispatch)
+    private val sessionBridge = SessionPlayer(player, ::dispatch)
+    val sessionPlayer: Player = sessionBridge
+    val isTransitioning: Boolean
+        get() = sessionBridge.isTransitioning
     private var controller: ListenableFuture<MediaController>? = null
     private var connectionGeneration = 0L
     private var visible = false
@@ -77,9 +80,18 @@ class PlayerEngine internal constructor(private val context: Context) {
                 awaitSession()
             }
         }
+        override fun prepareTransition(track: TrackItem?) {
+            android.util.Log.i("IsleTrace", "output prepareTransition track=${track?.id}")
+            finishReadyTiming(Timing.Outcome.CANCELLED)
+            val metadata = track?.let {
+                MediaMetadata.Builder().setTitle(it.title).setArtist(it.artist).build()
+            }
+            sessionBridge.beginTransition(metadata)
+            if (player.playWhenReady) player.playWhenReady = false
+        }
         override fun install(track: TrackItem, stream: ResolvedStream, generation: Long) = installStream(track, stream, generation)
-        override fun play(ready: Boolean) { android.util.Log.i("IsleTrace", "output play=$ready"); player.playWhenReady = ready }
-        override fun stop() { android.util.Log.i("IsleTrace", "output stop"); foregroundStartBlocked = false; finishReadyTiming(Timing.Outcome.CANCELLED); player.stop(); player.clearMediaItems() }
+        override fun play(ready: Boolean) { android.util.Log.i("IsleTrace", "output play=$ready"); player.playWhenReady = ready; sessionBridge.endTransition() }
+        override fun stop() { android.util.Log.i("IsleTrace", "output stop"); foregroundStartBlocked = false; finishReadyTiming(Timing.Outcome.CANCELLED); sessionBridge.endTransition(notifyListeners = false); player.stop(); player.clearMediaItems() }
         override fun seekTo(seconds: Long) { player.seekTo(seconds.coerceAtMost(Long.MAX_VALUE / 1000) * 1000) }
         override fun setVolume(volume: Float) { player.volume = volume }
     }, settings = DataStoreSettings(context))
@@ -140,7 +152,11 @@ class PlayerEngine internal constructor(private val context: Context) {
             command is PlayerCommand.PlayTrack ||
             command is PlayerCommand.PlayNext ||
             command is PlayerCommand.EnqueueTrack ||
-            command is PlayerCommand.PlayQueueItem
+            command is PlayerCommand.PlayQueueItem ||
+            command is PlayerCommand.Play ||
+            command is PlayerCommand.TogglePlayPause ||
+            command is PlayerCommand.Next ||
+            command is PlayerCommand.Previous
         if (needsWarmup && visible && controller == null) {
             scope.launch {
                 try { awaitSession() } catch (_: java.util.concurrent.ExecutionException) {}
@@ -238,7 +254,7 @@ class PlayerEngine internal constructor(private val context: Context) {
     private fun retryForegroundIfBlocked() {
         if (!foregroundStartBlocked) return
         foregroundStartBlocked = false
-        if (player.playWhenReady) foregroundRetry?.invoke()
+        if (player.playWhenReady || isTransitioning) foregroundRetry?.invoke()
     }
 
     private fun disconnect() {
