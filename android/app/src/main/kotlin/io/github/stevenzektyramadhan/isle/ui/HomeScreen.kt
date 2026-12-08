@@ -91,6 +91,7 @@ import io.github.stevenzektyramadhan.isle.model.PlaybackPosition
 import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.model.PlayerStatus
+import io.github.stevenzektyramadhan.isle.model.PlayerStatusCode
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.classifyPlayerStatus
 import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
@@ -405,8 +406,18 @@ fun HomeScreen(
                                         detail = status.detail ?: state.statusDetail,
                                         actions = {
                                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                if (StatusAction.Retry in status.actions && state.input.isNotBlank()) {
-                                                    TextButton(onClick = onSubmit, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
+                                                if (StatusAction.Retry in status.actions && (state.player.currentTrack != null || state.input.isNotBlank())) {
+                                                    TextButton(
+                                                        onClick = {
+                                                            if (state.player.currentTrack != null && (state.input.isBlank() || activeStatus.code == PlayerStatusCode.BACKGROUND_REQUIRED || activeStatus.code == PlayerStatusCode.PLAYBACK_FAILED)) {
+                                                                onDismissStatus()
+                                                                onCommand(PlayerCommand.Play)
+                                                            } else {
+                                                                onSubmit()
+                                                            }
+                                                        },
+                                                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                                    ) {
                                                         Text(stringResource(R.string.status_retry))
                                                     }
                                                 }

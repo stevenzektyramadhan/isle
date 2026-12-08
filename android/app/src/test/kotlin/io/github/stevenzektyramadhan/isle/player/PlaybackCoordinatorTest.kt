@@ -3,6 +3,7 @@ package io.github.stevenzektyramadhan.isle.player
 import io.github.stevenzektyramadhan.isle.data.ExtractorRepository
 import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.data.ResolvedStream
+import io.github.stevenzektyramadhan.isle.data.StreamStrategy
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.model.*
 import io.github.stevenzektyramadhan.isle.data.settings.*
@@ -1064,6 +1065,81 @@ class PlaybackCoordinatorTest {
             assertEquals(0.6f, coordinator.state.value.volume)
             assertEquals(1, writes)
             assertEquals(0.6f, store.saved.volume)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun backgroundAdvanceAndRetryUsePrepareTransitionInsteadOfStop() = runBlocking {
+        var prepareTransitions = 0
+        var stops = 0
+        var playing = false
+        var installedGen = -1L
+        val output = object : PlaybackOutput {
+            override suspend fun connect() = Unit
+            override fun prepareTransition(track: TrackItem?) {
+                prepareTransitions++
+                playing = false
+            }
+            override fun install(track: TrackItem, stream: ResolvedStream, generation: Long) {
+                installedGen = generation
+            }
+            override fun play(ready: Boolean) { playing = ready }
+            override fun stop() {
+                stops++
+                playing = false
+            }
+        }
+        val source = ExtractorRepository { _, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream","http_headers":{}}"""
+                "-I" in args -> tracks("r1" to "Radio One")
+                else -> track("a", "Alpha")
+            }
+        }
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            assertEquals(0, stops)
+            assertEquals(1, prepareTransitions)
+            assertTrue(playing)
+
+            // End of track triggers Advance.Fetch (autoplay radio lookup)
+            coordinator.ended(installedGen)
+            coordinator.settled()
+            assertEquals(0, stops)
+            assertTrue("Expected prepareTransition on radio advance", prepareTransitions >= 2)
+            assertTrue(playing)
+
+            // HTTP 403 triggers retry()
+            val recovery = PlaybackRecovery()
+            recovery.start(coordinator.state.value.currentTrack!!, installedGen, "m1", false)
+            coordinator.playerError(installedGen, "m1") { recovery.retry(installedGen, "m1", 403) }
+            coordinator.settled()
+            assertEquals(0, stops)
+            assertTrue("Expected prepareTransition on retry", prepareTransitions >= 3)
+            assertTrue(playing)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun playAfterBackgroundUnavailableReactivatesCurrentTrackWithoutRestoredPosition() = runBlocking {
+        val output = Output()
+        val coordinator = PlaybackCoordinator(repository(), this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            assertEquals(listOf("z"), output.installed)
+
+            coordinator.unavailable("Background playback unavailable; open Isle and try again", "service:fgs_blocked")
+            assertFalse(output.playing)
+            assertEquals("z", coordinator.state.value.currentTrack?.id)
+            assertEquals("service:fgs_blocked", coordinator.state.value.statusDetail)
+
+            coordinator.dispatch(PlayerCommand.Play)
+            coordinator.settled()
+            assertTrue(output.playing)
+            assertEquals(listOf("z", "z"), output.installed)
+            assertNull(coordinator.state.value.statusMessage)
+            assertNull(coordinator.state.value.statusDetail)
         } finally { coordinator.release() }
     }
 }

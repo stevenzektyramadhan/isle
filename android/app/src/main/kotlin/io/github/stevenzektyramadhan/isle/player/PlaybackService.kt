@@ -28,6 +28,11 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val keepForeground = startInForegroundRequired || (application as IsleApp).playerEngine.isTransitioning
+        super.onUpdateNotification(session, keepForeground)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onDestroy() {
