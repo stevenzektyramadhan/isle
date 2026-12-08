@@ -5,9 +5,10 @@ use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Rounding, Sense, Strok
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::audio::WorkerEvent;
 #[cfg(windows)]
 use crate::media_keys::MediaKeyManager;
-use crate::models::{AppConfig, AudioCommand, PlayerState};
+use crate::models::{AppConfig, AudioCommand, PlayerState, TrackItem};
 use crate::updater::VerifiedUpdate;
 
 pub const PILL_WIDTH: f32 = 290.0;
@@ -69,6 +70,19 @@ pub fn update_action_hint(version: &str, self_install: bool) -> String {
     } else {
         format!("Open the release page for Isle {version}")
     }
+}
+fn queue_tooltip_text(queue: &std::collections::VecDeque<TrackItem>) -> String {
+    if queue.is_empty() {
+        return "Track Queue (Empty)".to_owned();
+    }
+    let mut tip = format!("Clear Queue ({} tracks):\n", queue.len());
+    for (i, t) in queue.iter().take(5).enumerate() {
+        tip.push_str(&format!("{}. {}\n", i + 1, truncate_title(&t.title, 32)));
+    }
+    if queue.len() > 5 {
+        tip.push_str(&format!("...and {} more", queue.len() - 5));
+    }
+    tip.trim_end().to_owned()
 }
 pub fn truncate_title(title: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -493,7 +507,7 @@ fn set_windows_window_region(hwnd: *mut std::ffi::c_void, rect_px: [i32; 4], rad
 
 pub struct IsleApp {
     cmd_tx: Sender<AudioCommand>,
-    state_rx: Receiver<PlayerState>,
+    state_rx: Receiver<WorkerEvent>,
     state: PlayerState,
     config: AppConfig,
     expanded: bool,
@@ -503,6 +517,7 @@ pub struct IsleApp {
     #[cfg(windows)]
     last_region: Option<([i32; 4], i32)>,
     search_query: String,
+    seek_drag_secs: Option<u64>,
     last_window_pos: Option<Pos2>,
     muted_volume: Option<f32>,
     config_dirty: bool,
@@ -520,11 +535,9 @@ impl IsleApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         cmd_tx: Sender<AudioCommand>,
-        state_rx: Receiver<PlayerState>,
+        state_rx: Receiver<WorkerEvent>,
         mut config: AppConfig,
     ) -> Self {
-        #[cfg(not(windows))]
-        let _ = cc;
         #[cfg(windows)]
         let hwnd = cc
             .window_handle()
@@ -549,11 +562,13 @@ impl IsleApp {
         if update_check_started {
             config.last_update_check_secs = Some(now);
             let update_tx = update_tx.clone();
+            let egui_ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
                 if let Ok(Some(update)) =
                     crate::updater::check_for_update(env!("CARGO_PKG_VERSION"))
                 {
                     let _ = update_tx.send(update);
+                    egui_ctx.request_repaint();
                 }
             });
         }
@@ -570,6 +585,7 @@ impl IsleApp {
             #[cfg(windows)]
             last_region: None,
             search_query: String::new(),
+            seek_drag_secs: None,
             last_window_pos: None,
             muted_volume: None,
             config_dirty: update_check_started,
@@ -600,7 +616,7 @@ impl IsleApp {
         }
     }
 
-    fn start_update(&mut self) {
+    fn start_update(&mut self, ctx: &egui::Context) {
         if self.installing {
             return;
         }
@@ -623,10 +639,12 @@ impl IsleApp {
         self.install_rx = Some(install_rx);
         self.installing = true;
         self.update_note = None;
+        let egui_ctx = ctx.clone();
         std::thread::spawn(move || {
             let result =
                 crate::updater::download_and_install(&update).map_err(|error| error.to_string());
             let _ = install_tx.send(result);
+            egui_ctx.request_repaint();
         });
     }
 
@@ -642,9 +660,16 @@ impl IsleApp {
         }
     }
 
-    fn save_config_if_dirty(&mut self) {
-        if self.last_config_save.elapsed() >= Duration::from_millis(500) {
+    fn save_config_if_dirty(&mut self, ctx: &egui::Context) {
+        if !self.config_dirty {
+            return;
+        }
+        let delay = Duration::from_millis(500);
+        let elapsed = self.last_config_save.elapsed();
+        if elapsed >= delay {
             self.flush_config();
+        } else {
+            ctx.request_repaint_after(delay - elapsed);
         }
     }
 
@@ -701,7 +726,7 @@ impl IsleApp {
     fn collapsed(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let anim_t = self.state.is_playing.then(|| ctx.input(|i| i.time));
         if self.state.is_playing {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(66));
         }
         let (full, (title, artist)) = (ui.max_rect(), self.track_meta());
         let btn_rect =
@@ -783,7 +808,7 @@ impl IsleApp {
     fn expanded(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let anim_t = self.state.is_playing.then(|| ctx.input(|i| i.time));
         if self.state.is_playing {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(66));
         }
         let row_w = ui.max_rect().width();
         ui.spacing_mut().item_spacing.y = 11.0;
@@ -879,7 +904,7 @@ impl IsleApp {
                     });
                     let response = update_badge(ui, &label).on_hover_text(hint);
                     if response.clicked() && !self.installing {
-                        self.start_update();
+                        self.start_update(ctx);
                     }
                 } else {
                     let status_label = if self.state.is_playing {
@@ -924,27 +949,51 @@ impl IsleApp {
             .as_ref()
             .and_then(|t| t.duration_secs)
             .unwrap_or(0);
-        let ratio = if duration > 0 {
-            (self.state.elapsed_secs as f32 / duration as f32).clamp(0.0, 1.0)
-        } else if self.state.is_playing {
-            0.35
-        } else {
-            0.0
-        };
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             let (bar_rect, bar_resp) =
                 ui.allocate_exact_size(vec2(row_w, 14.0), Sense::click_and_drag());
             let track = Rect::from_center_size(bar_rect.center(), vec2(row_w, 4.5));
-            if (bar_resp.clicked() || bar_resp.dragged()) && duration > 0 {
-                if let Some(pos) = bar_resp.interact_pointer_pos() {
-                    let seek_ratio = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
-                    let seek_secs = (seek_ratio * duration as f32) as u64;
-                    let _ = self
-                        .cmd_tx
-                        .send(AudioCommand::Seek(Duration::from_secs(seek_secs)));
+            if duration > 0 {
+                if bar_resp.dragged() {
+                    if let Some(pos) = bar_resp.interact_pointer_pos() {
+                        let seek_ratio = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                        self.seek_drag_secs = Some((seek_ratio * duration as f32).round() as u64);
+                    }
+                } else if bar_resp.drag_stopped() {
+                    let seek_secs = self.seek_drag_secs.take().or_else(|| {
+                        bar_resp.interact_pointer_pos().map(|pos| {
+                            let seek_ratio =
+                                ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                            (seek_ratio * duration as f32).round() as u64
+                        })
+                    });
+                    if let Some(seek_secs) = seek_secs {
+                        let _ = self
+                            .cmd_tx
+                            .send(AudioCommand::Seek(Duration::from_secs(seek_secs)));
+                    }
+                } else if bar_resp.clicked() {
+                    self.seek_drag_secs = None;
+                    if let Some(pos) = bar_resp.interact_pointer_pos() {
+                        let seek_ratio = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                        let seek_secs = (seek_ratio * duration as f32).round() as u64;
+                        let _ = self
+                            .cmd_tx
+                            .send(AudioCommand::Seek(Duration::from_secs(seek_secs)));
+                    }
                 }
+            } else {
+                self.seek_drag_secs = None;
             }
+            let display_elapsed = self.seek_drag_secs.unwrap_or(self.state.elapsed_secs);
+            let ratio = if duration > 0 {
+                (display_elapsed as f32 / duration as f32).clamp(0.0, 1.0)
+            } else if self.state.is_playing {
+                0.35
+            } else {
+                0.0
+            };
             ui.painter().rect_filled(track, 2.5, TRACK_BG);
             let fill_w = (track.width() * ratio).max(if ratio > 0.0 { 6.0 } else { 0.0 });
             if fill_w > 0.0 {
@@ -975,7 +1024,7 @@ impl IsleApp {
             ui.painter().text(
                 ts_rect.left_center(),
                 egui::Align2::LEFT_CENTER,
-                format_duration(self.state.elapsed_secs),
+                format_duration(display_elapsed),
                 egui::FontId::proportional(10.5),
                 TEXT_MUTED,
             );
@@ -1057,19 +1106,12 @@ impl IsleApp {
             }
 
             let q_btn = paint_mode_btn(ui, ("✕", &q_lbl), !self.state.queue.is_empty());
-            let q_tooltip = if self.state.queue.is_empty() {
-                "Track Queue (Empty)".to_owned()
-            } else {
-                let mut tip = format!("Clear Queue ({} tracks):\n", self.state.queue.len());
-                for (i, t) in self.state.queue.iter().take(5).enumerate() {
-                    tip.push_str(&format!("{}. {}\n", i + 1, truncate_title(&t.title, 32)));
-                }
-                if self.state.queue.len() > 5 {
-                    tip.push_str(&format!("...and {} more", self.state.queue.len() - 5));
-                }
-                tip.trim_end().to_owned()
-            };
-            if q_btn.on_hover_text(q_tooltip).clicked() {
+            if q_btn
+                .on_hover_ui(|ui| {
+                    ui.label(queue_tooltip_text(&self.state.queue));
+                })
+                .clicked()
+            {
                 let _ = self.cmd_tx.send(AudioCommand::ClearQueue);
             }
         });
@@ -1127,13 +1169,15 @@ impl IsleApp {
         if (v_resp.clicked() || v_resp.dragged()) && v_rect.width() > 0.0 {
             if let Some(pos) = v_resp.interact_pointer_pos() {
                 let vol = ((pos.x - v_rect.left()) / v_rect.width()).clamp(0.0, 1.0) * 1.5;
-                self.state.volume = vol;
-                self.config.volume = vol;
-                if vol > 0.001 {
-                    self.muted_volume = None;
+                if (vol - self.state.volume).abs() > 0.002 {
+                    self.state.volume = vol;
+                    self.config.volume = vol;
+                    if vol > 0.001 {
+                        self.muted_volume = None;
+                    }
+                    let _ = self.cmd_tx.send(AudioCommand::SetVolume(vol));
+                    self.mark_config_dirty();
                 }
-                let _ = self.cmd_tx.send(AudioCommand::SetVolume(vol));
-                self.mark_config_dirty();
             }
         }
         let vol_pct = (self.state.volume * 100.0).round() as u32;
@@ -1239,12 +1283,31 @@ impl eframe::App for IsleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         let mut media_state_changed = false;
-        while let Ok(next_state) = self.state_rx.try_recv() {
-            #[cfg(windows)]
-            {
-                media_state_changed |= crate::audio::media_state_changed(&self.state, &next_state);
+        while let Ok(event) = self.state_rx.try_recv() {
+            match event {
+                WorkerEvent::FullState(next_state) => {
+                    #[cfg(windows)]
+                    {
+                        media_state_changed |=
+                            crate::audio::media_state_changed(&self.state, &next_state);
+                    }
+                    if self.state.current_track.as_ref().map(|t| &t.id)
+                        != next_state.current_track.as_ref().map(|t| &t.id)
+                    {
+                        self.seek_drag_secs = None;
+                    }
+                    self.state = next_state;
+                }
+                WorkerEvent::Elapsed(secs) => {
+                    self.state.elapsed_secs = secs;
+                }
+                WorkerEvent::DetectedBrowser(browser) => {
+                    if self.config.cookies_browser.as_deref() != Some(browser.as_str()) {
+                        self.config.cookies_browser = Some(browser);
+                        self.mark_config_dirty();
+                    }
+                }
             }
-            self.state = next_state;
         }
         #[cfg(windows)]
         if media_state_changed {
@@ -1269,7 +1332,6 @@ impl eframe::App for IsleApp {
                 }
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
         let (escape, toggle) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -1433,10 +1495,11 @@ impl eframe::App for IsleApp {
                     );
                 });
         }
-        self.save_config_if_dirty();
+        self.save_config_if_dirty(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.cmd_tx.send(AudioCommand::Shutdown);
         self.flush_config();
     }
 }
