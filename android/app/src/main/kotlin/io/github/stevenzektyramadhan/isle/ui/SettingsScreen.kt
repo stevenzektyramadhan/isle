@@ -1,9 +1,8 @@
 package io.github.stevenzektyramadhan.isle.ui
 
 import android.content.pm.PackageManager
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,11 +29,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
-import io.github.stevenzektyramadhan.isle.model.AudioQuality
-import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,11 +39,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.stevenzektyramadhan.isle.R
+import io.github.stevenzektyramadhan.isle.model.AudioQuality
+import io.github.stevenzektyramadhan.isle.model.PlayerCommand
 import io.github.stevenzektyramadhan.isle.model.PlayerState
 import io.github.stevenzektyramadhan.isle.update.AppUpdateResult
 import io.github.stevenzektyramadhan.isle.update.ManualUpdateResult
@@ -86,64 +86,65 @@ fun SettingsScreen(
         ytdlpLastCheckSecs = updater.lastCheckEpochSecs()
     }
 
-    Surface(modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Surface(modifier.fillMaxSize(), color = IsleColors.background) {
         Column(
             Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            // Native Top App Bar
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier
+                    .widthIn(max = 640.dp)
+                    .fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 IsleIconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
                     Icon(
                         painterResource(R.drawable.ic_arrow_back),
                         contentDescription = stringResource(R.string.settings_back),
-                        tint = MaterialTheme.colorScheme.onSurface,
+                        tint = IsleColors.textPrimary,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
                     stringResource(R.string.settings_title),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
+                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                    color = IsleColors.textPrimary,
                 )
             }
 
             Column(
-                Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                Modifier
+                    .widthIn(max = 640.dp)
+                    .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
-                // Playback settings group (user-facing first)
                 SettingsSection(title = stringResource(R.string.settings_playback_section)) {
-                    Column {
-                        Column(
-                            Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                stringResource(R.string.settings_audio_quality),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            AudioQualitySegmentedPill(
-                                selected = playerState.audioQuality,
-                                onSelect = { onCommand(PlayerCommand.SetAudioQuality(it)) },
-                            )
-                            Text(
-                                text = stringResource(
-                                    if (playerState.audioQuality == AudioQuality.HIGH) {
-                                        R.string.settings_quality_high_desc
-                                    } else {
-                                        R.string.settings_quality_saver_desc
-                                    },
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                    Column(Modifier.selectableGroup()) {
+                        Text(
+                            stringResource(R.string.settings_audio_quality),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = IsleColors.textSecondary,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
+                        )
+                        AudioQualityOptionRow(
+                            title = stringResource(R.string.settings_quality_high_short),
+                            subtitle = stringResource(R.string.settings_quality_high_desc),
+                            selected = playerState.audioQuality == AudioQuality.HIGH,
+                            onSelect = { onCommand(PlayerCommand.SetAudioQuality(AudioQuality.HIGH)) },
+                        )
+                        HorizontalDivider(color = IsleColors.divider, modifier = Modifier.padding(horizontal = 16.dp))
+                        AudioQualityOptionRow(
+                            title = stringResource(R.string.settings_quality_saver_short),
+                            subtitle = stringResource(R.string.settings_quality_saver_desc),
+                            selected = playerState.audioQuality == AudioQuality.DATA_SAVER,
+                            onSelect = { onCommand(PlayerCommand.SetAudioQuality(AudioQuality.DATA_SAVER)) },
+                        )
                         HorizontalDivider(color = IsleColors.divider)
                         SwitchRow(
                             title = stringResource(R.string.settings_show_artwork),
@@ -154,22 +155,57 @@ fun SettingsScreen(
                     }
                 }
 
-                // Audio engine group
+                SettingsSection(title = stringResource(R.string.settings_update_section)) {
+                    Column {
+                        SettingsActionRow(
+                            title = if (appUpdate.checking) stringResource(R.string.settings_checking_isle) else stringResource(R.string.settings_check_isle_update),
+                            subtitle = if (appUpdate.manual && !appUpdate.checking) {
+                                when (appUpdate.result) {
+                                    AppUpdateResult.Current -> stringResource(R.string.settings_isle_up_to_date)
+                                    AppUpdateResult.Error -> stringResource(R.string.settings_isle_update_error)
+                                    else -> null
+                                }
+                            } else null,
+                            subtitleError = appUpdate.manual && !appUpdate.checking && appUpdate.result == AppUpdateResult.Error,
+                            enabled = !appUpdate.checking,
+                            loading = appUpdate.checking,
+                            onClick = { appUpdate.check(true) },
+                        )
+                    }
+                }
+
+                if (appUpdate.result is AppUpdateResult.Available) {
+                    AppUpdateNotice(appUpdate, context, Modifier.fillMaxWidth(), ignoreDismissed = true)
+                }
+
                 SettingsSection(
                     title = stringResource(R.string.settings_engine_section),
                     trailingBadge = {
                         playerState.ytdlpAvailable?.let { available ->
-                            val (pillText, pillColor) = if (available)
-                                stringResource(R.string.settings_ytdlp_active) to MaterialTheme.colorScheme.primary
-                            else
-                                stringResource(R.string.settings_ytdlp_unavailable) to MaterialTheme.colorScheme.error
-                            Surface(shape = CircleShape, color = pillColor.copy(alpha = 0.14f)) {
-                                Text(
-                                    pillText,
-                                    Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = pillColor,
-                                )
+                            if (available) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = IsleColors.accentSurface,
+                                ) {
+                                    Text(
+                                        stringResource(R.string.settings_ytdlp_active),
+                                        Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IsleColors.accentMuted,
+                                    )
+                                }
+                            } else {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                ) {
+                                    Text(
+                                        stringResource(R.string.settings_ytdlp_unavailable),
+                                        Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
                             }
                         }
                     },
@@ -179,7 +215,7 @@ fun SettingsScreen(
                             Text(
                                 stringResource(R.string.settings_engine_description),
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = IsleColors.textSecondary,
                             )
                             val formattedLastCheck = remember(ytdlpLastCheckSecs) {
                                 ytdlpLastCheckSecs?.let { secs ->
@@ -192,14 +228,14 @@ fun SettingsScreen(
                                         Text(
                                             stringResource(R.string.settings_ytdlp_version, version),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            color = IsleColors.textSecondary,
                                         )
                                     }
                                     Text(
                                         formattedLastCheck?.let { stringResource(R.string.settings_ytdlp_last_checked, it) }
                                             ?: stringResource(R.string.settings_ytdlp_never_checked),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = IsleColors.textSecondary,
                                     )
                                 }
                             }
@@ -233,46 +269,24 @@ fun SettingsScreen(
                     }
                 }
 
-                // App updates group
-                SettingsSection(title = stringResource(R.string.settings_update_section)) {
-                    Column {
-                        SettingsActionRow(
-                            title = if (appUpdate.checking) stringResource(R.string.settings_checking_isle) else stringResource(R.string.settings_check_isle_update),
-                            subtitle = if (appUpdate.manual && !appUpdate.checking) {
-                                when (appUpdate.result) {
-                                    AppUpdateResult.Current -> stringResource(R.string.settings_isle_up_to_date)
-                                    AppUpdateResult.Error -> stringResource(R.string.settings_isle_update_error)
-                                    else -> null
-                                }
-                            } else null,
-                            subtitleError = appUpdate.manual && !appUpdate.checking && appUpdate.result == AppUpdateResult.Error,
-                            enabled = !appUpdate.checking,
-                            loading = appUpdate.checking,
-                            onClick = { appUpdate.check(true) },
-                        )
-                    }
-                }
-
-                if (appUpdate.result is AppUpdateResult.Available) {
-                    AppUpdateNotice(appUpdate, context, Modifier.fillMaxWidth())
-                }
-
-                // About group (bottom)
                 SettingsSection(title = stringResource(R.string.settings_about_section)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
                                 stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = IsleColors.textPrimary,
                             )
                             if (versionName.isNotEmpty()) {
-                                Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = IsleColors.surfaceStrong,
+                                ) {
                                     Text(
                                         "v$versionName",
                                         Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-                                        style = IsleTypography.tabularDuration,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IsleColors.textSecondary,
                                     )
                                 }
                             }
@@ -280,7 +294,7 @@ fun SettingsScreen(
                         Text(
                             stringResource(R.string.settings_description),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = IsleColors.textSecondary,
                         )
                     }
                 }
@@ -306,14 +320,14 @@ private fun SettingsSection(
             Text(
                 title,
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
+                color = IsleColors.textSecondary,
             )
             trailingBadge?.invoke()
         }
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(18.dp),
+            color = IsleColors.surface,
         ) {
             content()
         }
@@ -333,7 +347,6 @@ private fun SettingsActionRow(
         Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 56.dp)
-            .clip(MaterialTheme.shapes.large)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -343,23 +356,23 @@ private fun SettingsActionRow(
             Text(
                 title,
                 style = MaterialTheme.typography.titleSmall,
-                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (enabled) IsleColors.textPrimary else IsleColors.textSecondary,
             )
             if (subtitle != null) {
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (subtitleError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (subtitleError) MaterialTheme.colorScheme.error else IsleColors.textSecondary,
                 )
             }
         }
         if (loading) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
+            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = IsleColors.accentInteractive)
         } else {
             Icon(
                 painterResource(R.drawable.ic_refresh),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = IsleColors.textSecondary,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -367,56 +380,61 @@ private fun SettingsActionRow(
 }
 
 @Composable
-private fun AudioQualitySegmentedPill(
-    selected: AudioQuality,
-    onSelect: (AudioQuality) -> Unit,
+private fun AudioQualityOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
 ) {
-    val options = listOf(
-        AudioQuality.HIGH to stringResource(R.string.settings_quality_high_short),
-        AudioQuality.DATA_SAVER to stringResource(R.string.settings_quality_saver_short),
-    )
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = IsleColors.recessed,
-        border = BorderStroke(1.dp, IsleColors.subtleBorder),
-        modifier = Modifier.fillMaxWidth(),
+    val haptics = LocalHapticFeedback.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 60.dp)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect()
+                },
+            )
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(4.dp)
-                .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                ),
+                color = if (selected) IsleColors.textPrimary else IsleColors.textSecondary,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = IsleColors.textSecondary,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .border(
+                    width = if (selected) 2.dp else 1.5.dp,
+                    color = if (selected) IsleColors.accentMuted else IsleColors.textSecondary,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
         ) {
-            options.forEach { (quality, label) ->
-                val active = selected == quality
-                val containerColor by animateColorAsState(
-                    targetValue = if (active) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
-                    animationSpec = tween(160),
-                    label = "quality-tab-bg",
+            if (selected) {
+                Box(
+                    Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(IsleColors.accentMuted),
                 )
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = containerColor,
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 40.dp)
-                        .selectable(
-                            selected = active,
-                            role = Role.RadioButton,
-                            onClick = { onSelect(quality) },
-                        ),
-                ) {
-                    Box(Modifier.padding(horizontal = 8.dp, vertical = 9.dp), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
             }
         }
     }

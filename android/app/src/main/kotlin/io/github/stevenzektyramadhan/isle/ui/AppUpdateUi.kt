@@ -9,17 +9,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -198,9 +200,14 @@ class AppUpdateViewModel(
 }
 
 @Composable
-fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: Modifier = Modifier) {
+fun AppUpdateNotice(
+    viewModel: AppUpdateViewModel,
+    context: Context,
+    modifier: Modifier = Modifier,
+    ignoreDismissed: Boolean = false,
+) {
     val update = viewModel.result as? AppUpdateResult.Available ?: return
-    if (viewModel.dismissed) return
+    if (viewModel.dismissed && !ignoreDismissed) return
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, context) {
@@ -213,6 +220,11 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val primaryButtonColors = ButtonDefaults.buttonColors(
+        containerColor = IsleColors.accent,
+        contentColor = IsleColors.onAccent,
+    )
+
     SectionCard(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(stringResource(R.string.update_available, update.version), style = MaterialTheme.typography.titleMedium)
@@ -222,10 +234,14 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
                     val descRes = if (update.apkUrl != null) R.string.update_description else R.string.update_description_browser
                     Text(stringResource(descRes), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { viewModel.startUpdate(context, update) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Button(
+                            onClick = { viewModel.startUpdate(context, update) },
+                            colors = primaryButtonColors,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text(stringResource(R.string.update_action))
                         }
-                        TextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                        IsleTextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.update_later))
                         }
                     }
@@ -236,12 +252,21 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
                     } ?: stringResource(R.string.update_downloading)
                     Text(statusText, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (state.progress != null) {
-                        LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(
+                            progress = { state.progress },
+                            modifier = Modifier.fillMaxWidth().clip(CircleShape),
+                            color = IsleColors.accentInteractive,
+                            trackColor = IsleColors.sliderInactiveTrack,
+                        )
                     } else {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().clip(CircleShape),
+                            color = IsleColors.accentInteractive,
+                            trackColor = IsleColors.sliderInactiveTrack,
+                        )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = viewModel::cancelDownload, modifier = Modifier.heightIn(min = 48.dp)) {
+                        IsleTextButton(onClick = viewModel::cancelDownload, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.update_cancel))
                         }
                     }
@@ -249,10 +274,14 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
                 is UpdateInstallState.ReadyToInstall -> {
                     Text(stringResource(R.string.update_ready_to_install), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { viewModel.startUpdate(context, update) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Button(
+                            onClick = { viewModel.startUpdate(context, update) },
+                            colors = primaryButtonColors,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text(stringResource(R.string.update_install_action))
                         }
-                        TextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                        IsleTextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.update_later))
                         }
                     }
@@ -260,10 +289,14 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
                 is UpdateInstallState.NeedsInstallPermission -> {
                     Text(stringResource(R.string.update_permission_needed), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { viewModel.openInstallPermissionSettings(context) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Button(
+                            onClick = { viewModel.openInstallPermissionSettings(context) },
+                            colors = primaryButtonColors,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text(stringResource(R.string.update_allow_install))
                         }
-                        TextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
+                        IsleTextButton(onClick = viewModel::dismiss, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.update_later))
                         }
                     }
@@ -271,10 +304,14 @@ fun AppUpdateNotice(viewModel: AppUpdateViewModel, context: Context, modifier: M
                 UpdateInstallState.Failed -> {
                     Text(stringResource(R.string.update_download_failed), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { viewModel.startUpdate(context, update) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Button(
+                            onClick = { viewModel.startUpdate(context, update) },
+                            colors = primaryButtonColors,
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text(stringResource(R.string.update_retry))
                         }
-                        TextButton(onClick = { viewModel.openRelease(context, update) }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        IsleTextButton(onClick = { viewModel.openRelease(context, update) }, modifier = Modifier.heightIn(min = 48.dp)) {
                             Text(stringResource(R.string.update_open_browser))
                         }
                     }

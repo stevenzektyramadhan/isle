@@ -13,8 +13,11 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -34,7 +37,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -89,8 +94,7 @@ class MainActivity : ComponentActivity() {
             }
             val appUpdate = appUpdateViewModel
             var input by rememberSaveable { mutableStateOf("") }
-            var playerOpen by rememberSaveable { mutableStateOf(false) }
-            var settingsOpen by rememberSaveable { mutableStateOf(false) }
+            var activeScreen by rememberSaveable { mutableStateOf(ActiveScreen.Home) }
             var queueOpen by rememberSaveable { mutableStateOf(false) }
             var submitCount by rememberSaveable { mutableIntStateOf(0) }
             var dismissedStatusKey by rememberSaveable { mutableStateOf("") }
@@ -107,30 +111,32 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(playerState.currentTrack) {
-                if (playerState.currentTrack == null) {
-                    playerOpen = false
+                if (playerState.currentTrack == null && activeScreen == ActiveScreen.Player) {
+                    activeScreen = ActiveScreen.Home
                 }
             }
 
-            BackHandler(queueOpen || playerOpen || settingsOpen) {
+            BackHandler(queueOpen || activeScreen != ActiveScreen.Home) {
                 when {
                     queueOpen -> queueOpen = false
-                    playerOpen -> playerOpen = false
-                    settingsOpen -> settingsOpen = false
+                    activeScreen != ActiveScreen.Home -> activeScreen = ActiveScreen.Home
                 }
             }
 
             IsleTheme {
-                val showPlayer = playerOpen && playerState.currentTrack != null
+                val motionAllowed = LocalMotionEnabled.current
+                val showPlayer = activeScreen == ActiveScreen.Player && playerState.currentTrack != null
+                val settingsOpen = activeScreen == ActiveScreen.Settings
                 val overlayActive = showPlayer || settingsOpen
+                val depthSpec = if (motionAllowed) tween<Float>(260, easing = FastOutSlowInEasing) else snap()
                 val baseScale by animateFloatAsState(
                     targetValue = if (overlayActive) 0.96f else 1f,
-                    animationSpec = tween(260, easing = FastOutSlowInEasing),
+                    animationSpec = depthSpec,
                     label = "home-depth-scale",
                 )
                 val baseAlpha by animateFloatAsState(
                     targetValue = if (overlayActive) 0.7f else 1f,
-                    animationSpec = tween(260, easing = FastOutSlowInEasing),
+                    animationSpec = depthSpec,
                     label = "home-depth-alpha",
                 )
 
@@ -152,9 +158,9 @@ class MainActivity : ComponentActivity() {
                         onTogglePlayback = playerViewModel::togglePlayback,
                         onNext = { playerViewModel.dispatch(PlayerCommand.Next) },
                         onPrevious = { playerViewModel.dispatch(PlayerCommand.Previous) },
-                        onOpenPlayer = { playerOpen = true },
+                        onOpenPlayer = { activeScreen = ActiveScreen.Player },
                         onOpenQueue = { queueOpen = true },
-                        onOpenSettings = { settingsOpen = true },
+                        onOpenSettings = { activeScreen = ActiveScreen.Settings },
                         updateNotice = { AppUpdateNotice(appUpdate, this@MainActivity, Modifier.fillMaxWidth().padding(bottom = 12.dp)) },
                         onDismissStatus = { dismissedStatusKey = statusKey },
                         onCommand = playerViewModel::dispatch,
@@ -162,6 +168,8 @@ class MainActivity : ComponentActivity() {
                         positionFlow = playerViewModel.position,
                         modifier = Modifier
                             .fillMaxSize()
+                            .focusProperties { canFocus = !overlayActive }
+                            .then(if (overlayActive) Modifier.clearAndSetSemantics {} else Modifier)
                             .graphicsLayer {
                                 scaleX = baseScale
                                 scaleY = baseScale
@@ -171,14 +179,22 @@ class MainActivity : ComponentActivity() {
 
                     AnimatedVisibility(
                         visible = showPlayer,
-                        enter = slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(220)),
-                        exit = slideOutVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180)),
+                        enter = if (motionAllowed) {
+                            slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(220))
+                        } else {
+                            EnterTransition.None
+                        },
+                        exit = if (motionAllowed) {
+                            slideOutVertically(tween(240, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180))
+                        } else {
+                            ExitTransition.None
+                        },
                     ) {
                         PlayerScreen(
                             state = playerState,
                             positionFlow = playerViewModel.position,
                             onCommand = playerViewModel::dispatch,
-                            onClose = { playerOpen = false },
+                            onClose = { activeScreen = ActiveScreen.Home },
                             onOpenQueue = { queueOpen = true },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -186,14 +202,22 @@ class MainActivity : ComponentActivity() {
 
                     AnimatedVisibility(
                         visible = settingsOpen,
-                        enter = slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
-                        exit = slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180)),
+                        enter = if (motionAllowed) {
+                            slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(200))
+                        } else {
+                            EnterTransition.None
+                        },
+                        exit = if (motionAllowed) {
+                            slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it } + fadeOut(tween(180))
+                        } else {
+                            ExitTransition.None
+                        },
                     ) {
                         SettingsScreen(
                             playerState = playerState,
                             appUpdate = appUpdate,
                             onCommand = playerViewModel::dispatch,
-                            onBack = { settingsOpen = false },
+                            onBack = { activeScreen = ActiveScreen.Home },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -231,6 +255,8 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 }
+
+private enum class ActiveScreen { Home, Player, Settings }
 
 data class SearchUiState(
     val query: String = "",
