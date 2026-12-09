@@ -4,8 +4,11 @@ import android.content.res.Configuration
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -15,33 +18,33 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
-import kotlinx.coroutines.launch
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -55,9 +58,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,8 +73,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import java.util.Locale
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -80,10 +83,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -100,8 +105,11 @@ import io.github.stevenzektyramadhan.isle.model.RepeatMode
 import io.github.stevenzektyramadhan.isle.model.SleepTimerPreset
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.effectiveArtworkUrl
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun PlayerScreen(
@@ -117,144 +125,183 @@ fun PlayerScreen(
     val configuration = LocalConfiguration.current
     val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val needsCompactScroll = landscape || configuration.screenHeightDp < 580 || configuration.fontScale >= 1.5f
+    val motionAllowed = LocalMotionEnabled.current
+    val resources = LocalResources.current
 
     var volumeExpanded by rememberSaveable { mutableStateOf(false) }
     var timerSheetOpen by rememberSaveable { mutableStateOf(false) }
     var lyricsOpen by rememberSaveable { mutableStateOf(false) }
 
-    // Swipe down to collapse
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val showFeedback: (String) -> Unit = { message ->
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+    val onShuffleWithFeedback = {
+        onCommand(PlayerCommand.ShuffleQueue)
+        showFeedback(resources.getString(R.string.feedback_queue_shuffled))
+    }
+
+    // Swipe down to collapse (always active on header in portrait)
     val density = LocalDensity.current
     val dismissThresholdPx = with(density) { 110.dp.toPx() }
     val dragOffsetY = remember { Animatable(0f) }
-    val scope = rememberCoroutineScope()
+    val headerDragModifier = if (!landscape) {
+        Modifier.draggable(
+            orientation = Orientation.Vertical,
+            state = rememberDraggableState { delta ->
+                scope.launch {
+                    dragOffsetY.snapTo((dragOffsetY.value + delta).coerceAtLeast(0f))
+                }
+            },
+            onDragStopped = { velocity ->
+                scope.launch {
+                    if (dragOffsetY.value > dismissThresholdPx || velocity > 900f) {
+                        onClose()
+                        dragOffsetY.snapTo(0f)
+                    } else if (motionAllowed) {
+                        dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                    } else {
+                        dragOffsetY.snapTo(0f)
+                    }
+                }
+            },
+        )
+    } else {
+        Modifier
+    }
 
-    Surface(
-        color = MaterialTheme.colorScheme.background,
-        modifier = modifier
-            .fillMaxSize()
-            .graphicsLayer { translationY = dragOffsetY.value }
-            .draggable(
-                orientation = Orientation.Vertical,
-                enabled = !needsCompactScroll && !lyricsOpen,
-                state = rememberDraggableState { delta ->
-                    scope.launch {
-                        dragOffsetY.snapTo((dragOffsetY.value + delta).coerceAtLeast(0f))
-                    }
-                },
-                onDragStopped = { velocity ->
-                    scope.launch {
-                        if (dragOffsetY.value > dismissThresholdPx || velocity > 900f) {
-                            onClose()
-                            dragOffsetY.snapTo(0f)
-                        } else {
-                            dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-                        }
-                    }
-                },
-            ),
-    ) {
-        if (landscape) {
-            Row(
-                Modifier
-                    .fillMaxSize()
-                    .safeDrawingPadding()
-                    .widthIn(max = 840.dp)
-                    .padding(horizontal = 24.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(28.dp),
-            ) {
+    Box(modifier.fillMaxSize()) {
+        Surface(
+            color = IsleColors.background,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationY = dragOffsetY.value },
+        ) {
+            if (landscape) {
                 Column(
                     Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
+                        .fillMaxSize()
+                        .safeDrawingPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     PlayerHeader(
                         state = state,
                         onClose = onClose,
                         onOpenQueue = onOpenQueue,
                         showHandle = false,
+                        modifier = Modifier
+                            .widthIn(max = 840.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 4.dp),
                     )
-                    AnimatedContent(
-                        targetState = lyricsOpen,
-                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
-                        label = "landscape-artwork-lyrics",
-                    ) { showLyrics ->
-                        if (showLyrics) {
-                            LyricsPanel(
-                                track = track,
+                    Row(
+                        Modifier
+                            .weight(1f)
+                            .widthIn(max = 840.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(28.dp),
+                    ) {
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AnimatedContent(
+                                targetState = lyricsOpen,
+                                transitionSpec = {
+                                    if (motionAllowed) {
+                                        fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                                    } else {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    }
+                                },
+                                label = "landscape-artwork-lyrics",
+                            ) { showLyrics ->
+                                if (showLyrics) {
+                                    LyricsPanel(
+                                        track = track,
+                                        positionFlow = positionFlow,
+                                        isPlaying = state.isPlaying,
+                                        onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(180.dp),
+                                    )
+                                } else {
+                                    TrackArtworkCard(
+                                        playing = state.isPlaying,
+                                        sourceLabel = trackSourceLabel(track.originalUrl),
+                                        artworkUrl = track.effectiveArtworkUrl(),
+                                        showArtwork = state.showArtwork,
+                                        modifier = Modifier.size(164.dp),
+                                    )
+                                }
+                            }
+                            PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
+                            PlayerSeekRow(
                                 positionFlow = positionFlow,
-                                isPlaying = state.isPlaying,
+                                fallbackDurationSecs = track.durationSecs,
                                 onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(180.dp),
                             )
-                        } else {
-                            TrackArtworkCard(
-                                playing = state.isPlaying,
-                                sourceLabel = trackSourceLabel(track.originalUrl),
-                                artworkUrl = track.effectiveArtworkUrl(),
-                                showArtwork = state.showArtwork,
-                                modifier = Modifier.size(164.dp),
-                            )
+                            PlayerControls(state, onCommand, onShuffle = onShuffleWithFeedback)
+                        }
+
+                        Column(
+                            Modifier
+                                .weight(0.95f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            PlayerVolumePanel(state, onCommand)
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = IsleColors.surface,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                SwitchRow(
+                                    title = stringResource(R.string.autoplay),
+                                    subtitle = state.autoplayAnchor?.title?.let { stringResource(R.string.home_autoplay_anchor, cleanDisplayTitle(it)) }
+                                        ?: stringResource(R.string.autoplay_description),
+                                    checked = state.autoplayEnabled,
+                                    onCheckedChange = { onCommand(PlayerCommand.ToggleAutoplay) },
+                                )
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PlayerLyricsTrigger(lyricsOpen, onClick = { lyricsOpen = !lyricsOpen }, modifier = Modifier.weight(1f))
+                                PlayerTimerTrigger(state.sleepTimer, onClick = { timerSheetOpen = true }, modifier = Modifier.weight(1f))
+                            }
                         }
                     }
-                    PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
-                    PlayerSeekRow(
-                        positionFlow = positionFlow,
-                        fallbackDurationSecs = track.durationSecs,
-                        onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
-                    )
-                    PlayerControls(state, onCommand)
                 }
+            } else {
+                val portraitModifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+                    .padding(horizontal = 24.dp, vertical = 8.dp)
+                    .let { if (needsCompactScroll) it.verticalScroll(rememberScrollState()) else it }
 
-                Column(
-                    Modifier
-                        .weight(0.95f)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Spacer(Modifier.height(40.dp))
-                    PlayerVolumePanel(state, onCommand)
-                    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
-                        SwitchRow(
-                            title = stringResource(R.string.autoplay),
-                            subtitle = state.autoplayAnchor?.title?.let { stringResource(R.string.home_autoplay_anchor, it) }
-                                ?: stringResource(R.string.autoplay_description),
-                            checked = state.autoplayEnabled,
-                            onCheckedChange = { onCommand(PlayerCommand.ToggleAutoplay) },
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    Column(
+                        modifier = portraitModifier.widthIn(max = 560.dp),
+                        verticalArrangement = if (needsCompactScroll) Arrangement.spacedBy(16.dp) else Arrangement.SpaceBetween,
+                    ) {
+                        PlayerHeader(
+                            state = state,
+                            onClose = onClose,
+                            onOpenQueue = onOpenQueue,
+                            showHandle = true,
+                            modifier = headerDragModifier,
                         )
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        PlayerLyricsTrigger(lyricsOpen, onClick = { lyricsOpen = !lyricsOpen }, modifier = Modifier.weight(1f))
-                        PlayerTimerTrigger(state.sleepTimer, onClick = { timerSheetOpen = true }, modifier = Modifier.weight(1f))
-                        PlayerQueueTrigger(state.queue.size, onOpenQueue, modifier = Modifier.weight(1f))
-                    }
-                }
-            }
-        } else {
-            val portraitModifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(horizontal = 24.dp, vertical = 8.dp)
-                .let { if (needsCompactScroll) it.verticalScroll(rememberScrollState()) else it }
 
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                Column(
-                    modifier = portraitModifier.widthIn(max = 560.dp),
-                    verticalArrangement = if (needsCompactScroll) Arrangement.spacedBy(16.dp) else Arrangement.SpaceBetween,
-                ) {
-                    PlayerHeader(
-                        state = state,
-                        onClose = onClose,
-                        onOpenQueue = onOpenQueue,
-                        showHandle = true,
-                    )
-
-                    // Adaptive artwork or on-demand lyrics area keeps full player on 1 screen
-                    Box(
-                        modifier = if (needsCompactScroll) {
+                        // Adaptive artwork or on-demand lyrics area keeps full player on 1 screen
+                        val artworkAreaModifier = if (needsCompactScroll) {
                             Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 8.dp)
@@ -263,77 +310,121 @@ fun PlayerScreen(
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .padding(vertical = 12.dp)
-                        },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        AnimatedContent(
-                            targetState = lyricsOpen,
-                            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
-                            label = "portrait-artwork-lyrics",
-                        ) { showLyrics ->
-                            if (showLyrics) {
-                                LyricsPanel(
-                                    track = track,
-                                    positionFlow = positionFlow,
-                                    isPlaying = state.isPlaying,
-                                    onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
-                                    modifier = if (needsCompactScroll) {
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(260.dp)
+                        }.let { base ->
+                            if (!needsCompactScroll && !lyricsOpen) base.then(headerDragModifier) else base
+                        }
+                        Box(
+                            modifier = artworkAreaModifier,
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AnimatedContent(
+                                targetState = lyricsOpen,
+                                transitionSpec = {
+                                    if (motionAllowed) {
+                                        fadeIn(tween(180)) togetherWith fadeOut(tween(140))
                                     } else {
-                                        Modifier.fillMaxSize()
-                                    },
-                                )
-                            } else {
-                                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                    TrackArtworkCard(
-                                        playing = state.isPlaying,
-                                        sourceLabel = trackSourceLabel(track.originalUrl),
-                                        artworkUrl = track.effectiveArtworkUrl(),
-                                        showArtwork = state.showArtwork,
-                                        modifier = Modifier
-                                            .sizeIn(maxWidth = 280.dp, maxHeight = 280.dp)
-                                            .aspectRatio(1f),
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    }
+                                },
+                                label = "portrait-artwork-lyrics",
+                            ) { showLyrics ->
+                                if (showLyrics) {
+                                    LyricsPanel(
+                                        track = track,
+                                        positionFlow = positionFlow,
+                                        isPlaying = state.isPlaying,
+                                        onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
+                                        modifier = if (needsCompactScroll) {
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .height(260.dp)
+                                        } else {
+                                            Modifier.fillMaxSize()
+                                        },
                                     )
+                                } else {
+                                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                        TrackArtworkCard(
+                                            playing = state.isPlaying,
+                                            sourceLabel = trackSourceLabel(track.originalUrl),
+                                            artworkUrl = track.effectiveArtworkUrl(),
+                                            showArtwork = state.showArtwork,
+                                            modifier = Modifier
+                                                .sizeIn(maxWidth = 284.dp, maxHeight = 284.dp)
+                                                .aspectRatio(1f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
+
+                            PlayerSeekRow(
+                                positionFlow = positionFlow,
+                                fallbackDurationSecs = track.durationSecs,
+                                onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
+                            )
+
+                            PlayerControls(state, onCommand, onShuffle = onShuffleWithFeedback)
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 52.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                AnimatedContent(
+                                    targetState = volumeExpanded,
+                                    transitionSpec = {
+                                        if (motionAllowed) {
+                                            fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                                        } else {
+                                            EnterTransition.None togetherWith ExitTransition.None
+                                        }
+                                    },
+                                    label = "portrait-utility-volume",
+                                ) { showVolume ->
+                                    if (showVolume) {
+                                        PlayerVolumePanel(
+                                            state = state,
+                                            onCommand = onCommand,
+                                            onClose = { volumeExpanded = false },
+                                        )
+                                    } else {
+                                        PlayerUtilityRow(
+                                            state = state,
+                                            volumeExpanded = false,
+                                            lyricsOpen = lyricsOpen,
+                                            onToggleVolume = { volumeExpanded = true },
+                                            onToggleLyrics = { lyricsOpen = !lyricsOpen },
+                                            onOpenTimer = { timerSheetOpen = true },
+                                            onToggleAutoplay = { onCommand(PlayerCommand.ToggleAutoplay) },
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                        PlayerTrackInfo(track, favorite = favorite, onToggleFavorite = { onCommand(PlayerCommand.ToggleFavorite(track)) })
-
-                        PlayerSeekRow(
-                            positionFlow = positionFlow,
-                            fallbackDurationSecs = track.durationSecs,
-                            onSeekTo = { onCommand(PlayerCommand.SeekTo(it)) },
-                        )
-
-                        PlayerControls(state, onCommand)
-
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            AnimatedVisibility(
-                                visible = volumeExpanded,
-                                enter = expandVertically() + fadeIn(),
-                                exit = shrinkVertically() + fadeOut(),
-                            ) {
-                                PlayerVolumePanel(state, onCommand)
-                            }
-
-                            PlayerUtilityRow(
-                                state = state,
-                                volumeExpanded = volumeExpanded,
-                                lyricsOpen = lyricsOpen,
-                                onToggleVolume = { volumeExpanded = !volumeExpanded },
-                                onToggleLyrics = { lyricsOpen = !lyricsOpen },
-                                onOpenTimer = { timerSheetOpen = true },
-                                onToggleAutoplay = { onCommand(PlayerCommand.ToggleAutoplay) },
-                            )
-                        }
-                    }
                 }
             }
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .safeDrawingPadding()
+                .widthIn(max = 560.dp)
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp),
+        ) { data ->
+            Snackbar(
+                snackbarData = data,
+                containerColor = IsleColors.surfaceStrong,
+                contentColor = IsleColors.textPrimary,
+                shape = RoundedCornerShape(14.dp),
+            )
         }
     }
 
@@ -375,24 +466,25 @@ private fun SleepTimerSheet(
     ModalBottomSheet(
         onDismissRequest = onClose,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        scrimColor = Color.Black.copy(alpha = 0.6f),
+        contentColor = IsleColors.textPrimary,
+        scrimColor = IsleColors.scrim,
     ) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(stringResource(R.string.sleep_timer_title), style = MaterialTheme.typography.headlineSmall)
-                IsleIconButton(onClick = onClose) {
+                Text(stringResource(R.string.sleep_timer_title), style = MaterialTheme.typography.headlineSmall, color = IsleColors.textPrimary)
+                IsleIconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
                     Icon(
                         painterResource(R.drawable.ic_close),
                         contentDescription = stringResource(R.string.close),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = IsleColors.textSecondary,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
@@ -400,25 +492,29 @@ private fun SleepTimerSheet(
                 val selected = activePreset == preset
                 Surface(
                     onClick = { onSelect(preset) },
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 52.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (selected) IsleColors.accentSurface else IsleColors.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp),
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
                             text = sleepTimerLabel(preset),
                             style = MaterialTheme.typography.titleSmall,
-                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            color = if (selected) IsleColors.onAccentSurface else IsleColors.textPrimary,
                         )
                         if (selected) {
                             Icon(
                                 painterResource(R.drawable.ic_timer),
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                tint = IsleColors.accentMuted,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -427,11 +523,12 @@ private fun SleepTimerSheet(
             }
             if (activePreset != null) {
                 HorizontalDivider(Modifier.padding(top = 4.dp), color = IsleColors.divider)
-                TextButton(
+                IsleTextButton(
                     onClick = onCancelTimer,
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
+                    contentColor = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(stringResource(R.string.sleep_timer_cancel), color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.sleep_timer_cancel))
                 }
             }
         }
@@ -444,14 +541,15 @@ private fun PlayerHeader(
     onClose: () -> Unit,
     onOpenQueue: () -> Unit,
     showHandle: Boolean,
+    modifier: Modifier = Modifier,
 ) {
     val closeDesc = stringResource(R.string.player_close)
     val queueDesc = stringResource(R.string.player_queue_open)
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         if (showHandle) {
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f),
+                color = IsleColors.dragHandle,
                 modifier = Modifier
                     .padding(top = 4.dp, bottom = 6.dp)
                     .size(width = 36.dp, height = 4.dp),
@@ -467,13 +565,13 @@ private fun PlayerHeader(
                 Icon(
                     painterResource(R.drawable.ic_chevron_down),
                     contentDescription = closeDesc,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = IsleColors.textSecondary,
                 )
             }
             Text(
                 text = if (state.isPlaying) stringResource(R.string.player_live) else stringResource(R.string.player_paused),
-                style = MaterialTheme.typography.labelMedium,
-                color = if (state.isPlaying) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = if (state.isPlaying) IsleColors.accentMuted else IsleColors.textSecondary,
                 modifier = Modifier.align(Alignment.Center),
             )
             BadgedBox(
@@ -481,8 +579,8 @@ private fun PlayerHeader(
                 badge = {
                     if (state.queue.isNotEmpty()) {
                         Badge(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            containerColor = IsleColors.accent,
+                            contentColor = IsleColors.onAccent,
                         ) {
                             Text("${state.queue.size}", style = MaterialTheme.typography.labelSmall)
                         }
@@ -493,7 +591,7 @@ private fun PlayerHeader(
                     Icon(
                         painterResource(R.drawable.ic_queue),
                         contentDescription = queueDesc,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = IsleColors.textSecondary,
                     )
                 }
             }
@@ -506,31 +604,34 @@ private fun PlayerTrackInfo(track: TrackItem, favorite: Boolean, onToggleFavorit
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = track.title,
-                style = MaterialTheme.typography.headlineMedium,
+                text = cleanDisplayTitle(track.title),
+                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onBackground,
+                color = IsleColors.textPrimary,
             )
-            track.artist?.takeIf(String::isNotBlank)?.let {
+            cleanDisplayArtist(track.artist)?.let {
                 Text(
                     text = it,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = IsleColors.textSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        IsleIconButton(onClick = onToggleFavorite, modifier = Modifier.size(48.dp)) {
+        IsleIconButton(
+            onClick = onToggleFavorite,
+            modifier = Modifier.size(48.dp),
+        ) {
             Icon(
                 painter = painterResource(if (favorite) R.drawable.ic_favorite else R.drawable.ic_favorite_border),
                 contentDescription = stringResource(if (favorite) R.string.favorite_remove else R.string.favorite_add),
-                tint = if (favorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (favorite) IsleColors.accentMuted else IsleColors.textSecondary,
                 modifier = Modifier.size(24.dp),
             )
         }
@@ -551,13 +652,14 @@ private fun PlayerSeekRow(
     val elapsedSecs = if (duration != null) (seekProgress * duration).toLong() else position.elapsedSecs
     val elapsed = formatPlayerTime(elapsedSecs)
     val total = duration?.let(::formatPlayerTime) ?: "--:--"
-    Column(Modifier.fillMaxWidth()) {
-        IsleSlider(
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        TrackSeekBar(
             value = seekProgress,
             onValueChange = { dragValue = it },
             enabled = duration != null,
             semanticsName = seekDesc,
             stateDescription = "$elapsed / $total",
+            previewText = elapsed,
             onValueChangeFinished = {
                 dragValue?.let { v -> if (duration != null) onSeekTo((v * duration).toLong()) }
                 dragValue = null
@@ -570,14 +672,22 @@ private fun PlayerSeekRow(
                 .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(elapsed, style = IsleTypography.tabularTime, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(total, style = IsleTypography.tabularTime, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                elapsed,
+                style = IsleTypography.tabularTime,
+                color = if (dragValue != null) IsleColors.textPrimary else IsleColors.textSecondary,
+            )
+            Text(total, style = IsleTypography.tabularTime, color = IsleColors.textSecondary)
         }
     }
 }
 
 @Composable
-private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Unit) {
+private fun PlayerControls(
+    state: PlayerState,
+    onCommand: (PlayerCommand) -> Unit,
+    onShuffle: () -> Unit,
+) {
     val shuffleDesc = stringResource(R.string.player_shuffle)
     val prevDesc = stringResource(R.string.player_previous)
     val nextDesc = stringResource(R.string.player_next)
@@ -590,6 +700,7 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
         },
     )
     val canShuffle = state.queue.size >= 2
+    val repeatActive = state.repeatMode != RepeatMode.OFF
     val haptics = LocalHapticFeedback.current
 
     Row(
@@ -600,7 +711,7 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
         IsleIconButton(
             onClick = {
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onCommand(PlayerCommand.ShuffleQueue)
+                onShuffle()
             },
             enabled = canShuffle,
             modifier = Modifier
@@ -610,7 +721,7 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
             Icon(
                 painterResource(R.drawable.ic_shuffle),
                 contentDescription = shuffleDesc,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = IsleColors.textSecondary,
                 modifier = Modifier.size(22.dp),
             )
         }
@@ -624,16 +735,16 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
             Icon(
                 painterResource(R.drawable.ic_skip_previous),
                 contentDescription = prevDesc,
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = IsleColors.textPrimary,
                 modifier = Modifier.size(28.dp),
             )
         }
         PlayPauseButton(
             playing = state.isPlaying,
             onClick = { onCommand(PlayerCommand.TogglePlayPause) },
-            modifier = Modifier.size(68.dp),
+            modifier = Modifier.size(66.dp),
             description = playPauseDesc,
-            iconSize = 32.dp,
+            iconSize = 30.dp,
         )
         IsleIconButton(
             onClick = {
@@ -645,7 +756,7 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
             Icon(
                 painterResource(R.drawable.ic_skip_next),
                 contentDescription = nextDesc,
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = IsleColors.textPrimary,
                 modifier = Modifier.size(28.dp),
             )
         }
@@ -656,38 +767,50 @@ private fun PlayerControls(state: PlayerState, onCommand: (PlayerCommand) -> Uni
             },
             modifier = Modifier.size(48.dp),
         ) {
-            Icon(
-                painterResource(if (state.repeatMode == RepeatMode.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
-                contentDescription = repeatDesc,
-                tint = if (state.repeatMode != RepeatMode.OFF) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (repeatActive) IsleColors.accentSurface else Color.Transparent),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(if (state.repeatMode == RepeatMode.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
+                    contentDescription = repeatDesc,
+                    tint = if (repeatActive) IsleColors.accentMuted else IsleColors.textSecondary,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun PlayerVolumePanel(state: PlayerState, onCommand: (PlayerCommand) -> Unit) {
+private fun PlayerVolumePanel(
+    state: PlayerState,
+    onCommand: (PlayerCommand) -> Unit,
+    onClose: (() -> Unit)? = null,
+) {
     val volumeDesc = stringResource(R.string.volume)
     var draggingVolume by remember { mutableStateOf<Float?>(null) }
     val displayedVolume = (draggingVolume ?: state.volume).coerceIn(0f, 1f)
     val percent = "${(displayedVolume * 100).toInt()}%"
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(16.dp),
+        color = IsleColors.surface,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
+                .padding(start = 14.dp, end = if (onClose != null) 4.dp else 14.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
                 painterResource(R.drawable.ic_volume_down),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = IsleColors.textSecondary,
                 modifier = Modifier.size(18.dp),
             )
             IsleSlider(
@@ -708,9 +831,19 @@ private fun PlayerVolumePanel(state: PlayerState, onCommand: (PlayerCommand) -> 
             Text(
                 percent,
                 style = IsleTypography.tabularTime,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = IsleColors.textSecondary,
                 modifier = Modifier.width(38.dp),
             )
+            if (onClose != null) {
+                IsleIconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                    Icon(
+                        painterResource(R.drawable.ic_close),
+                        contentDescription = stringResource(R.string.player_volume_close),
+                        tint = IsleColors.textSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -732,7 +865,7 @@ private fun PlayerUtilityRow(
         Modifier
             .fillMaxWidth()
             .padding(bottom = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         UtilityActionTile(
@@ -741,7 +874,10 @@ private fun PlayerUtilityRow(
             contentDescription = stringResource(R.string.player_volume_toggle),
             active = volumeExpanded,
             tabularLabel = true,
-            onClick = onToggleVolume,
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onToggleVolume()
+            },
             modifier = Modifier.weight(1f),
         )
         UtilityActionTile(
@@ -749,7 +885,10 @@ private fun PlayerUtilityRow(
             label = stringResource(R.string.player_utility_lyrics),
             contentDescription = stringResource(R.string.player_lyrics_toggle),
             active = lyricsOpen,
-            onClick = onToggleLyrics,
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onToggleLyrics()
+            },
             modifier = Modifier.weight(1f),
         )
         UtilityActionTile(
@@ -757,13 +896,16 @@ private fun PlayerUtilityRow(
             label = state.sleepTimer?.let { sleepTimerLabel(it) } ?: stringResource(R.string.sleep_timer_chip),
             contentDescription = stringResource(R.string.sleep_timer_title),
             active = timerActive,
-            onClick = onOpenTimer,
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onOpenTimer()
+            },
             modifier = Modifier.weight(1f),
         )
         val autoplayDesc = stringResource(R.string.autoplay)
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = if (state.autoplayEnabled) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+            color = if (state.autoplayEnabled) IsleColors.accentSurface else Color.Transparent,
             modifier = Modifier
                 .weight(1f)
                 .defaultMinSize(minHeight = 48.dp)
@@ -801,10 +943,13 @@ private fun UtilityActionTile(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
-        color = if (active) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        color = if (active) IsleColors.accentSurface else Color.Transparent,
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
-            .semantics { this.contentDescription = contentDescription },
+            .semantics {
+                this.contentDescription = contentDescription
+                this.selected = active
+            },
     ) {
         UtilityTileContent(
             icon = icon,
@@ -822,7 +967,8 @@ private fun UtilityTileContent(
     active: Boolean,
     tabularLabel: Boolean,
 ) {
-    val tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+    val iconTint = if (active) IsleColors.accentMuted else IsleColors.textSecondary
+    val textTint = if (active) IsleColors.onAccentSurface else IsleColors.textSecondary
     Column(
         Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -831,13 +977,13 @@ private fun UtilityTileContent(
         Icon(
             painterResource(icon),
             contentDescription = null,
-            tint = tint,
+            tint = iconTint,
             modifier = Modifier.size(18.dp),
         )
         Text(
             text = label,
-            style = if (tabularLabel) IsleTypography.tabularTime.copy(fontSize = MaterialTheme.typography.labelSmall.fontSize) else MaterialTheme.typography.labelSmall,
-            color = tint,
+            style = if (tabularLabel) IsleTypography.tabularTime else MaterialTheme.typography.labelSmall,
+            color = textTint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -848,25 +994,25 @@ private fun UtilityTileContent(
 private fun PlayerLyricsTrigger(active: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Surface(
         onClick = onClick,
-        shape = CircleShape,
-        color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) IsleColors.accentSurface else IsleColors.surface,
         modifier = modifier.defaultMinSize(minHeight = 48.dp),
     ) {
         Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
             Icon(
                 painterResource(R.drawable.ic_lyrics),
                 contentDescription = stringResource(R.string.player_lyrics_toggle),
-                tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (active) IsleColors.accentMuted else IsleColors.textSecondary,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 text = stringResource(R.string.player_utility_lyrics),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (active) IsleColors.onAccentSurface else IsleColors.textSecondary,
                 maxLines = 1,
             )
         }
@@ -878,54 +1024,26 @@ private fun PlayerTimerTrigger(activePreset: SleepTimerPreset?, onClick: () -> U
     val active = activePreset != null
     Surface(
         onClick = onClick,
-        shape = CircleShape,
-        color = if (active) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) IsleColors.accentSurface else IsleColors.surface,
         modifier = modifier.defaultMinSize(minHeight = 48.dp),
     ) {
         Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
             Icon(
                 painterResource(R.drawable.ic_timer),
                 contentDescription = stringResource(R.string.sleep_timer_title),
-                tint = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (active) IsleColors.accentMuted else IsleColors.textSecondary,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 text = activePreset?.let { sleepTimerLabel(it) } ?: stringResource(R.string.sleep_timer_chip),
                 style = MaterialTheme.typography.labelMedium,
-                color = if (active) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (active) IsleColors.onAccentSurface else IsleColors.textSecondary,
                 maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-private fun PlayerQueueTrigger(queueSize: Int, onOpenQueue: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(
-        onClick = onOpenQueue,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = modifier.defaultMinSize(minHeight = 48.dp),
-    ) {
-        Row(
-            Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                painterResource(R.drawable.ic_queue),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                stringResource(R.string.player_queue_pill, queueSize),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -943,11 +1061,22 @@ private fun LyricsPanel(
     val position by positionFlow.collectAsStateWithLifecycle()
     val elapsedMillis = position.elapsedMillis
     val haptics = LocalHapticFeedback.current
+    val resources = LocalResources.current
+    val motionAllowed = LocalMotionEnabled.current
+    val scope = rememberCoroutineScope()
     var retryNonce by remember { mutableIntStateOf(0) }
     var result by remember(track.originalUrl, retryNonce) { mutableStateOf<LyricsFetchResult?>(null) }
     var offsetMillis by remember(track.originalUrl) { mutableLongStateOf(LyricsStore.getOffset(track.originalUrl)) }
     var displayPosMillis by remember(track.originalUrl) { mutableLongStateOf(elapsedMillis) }
     var syncExpanded by rememberSaveable(track.originalUrl) { mutableStateOf(false) }
+    var syncFeedback by remember(track.originalUrl) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(syncFeedback) {
+        if (syncFeedback != null) {
+            delay(2_500L)
+            syncFeedback = null
+        }
+    }
 
     LaunchedEffect(track.originalUrl, retryNonce) {
         result = null
@@ -968,197 +1097,264 @@ private fun LyricsPanel(
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, IsleColors.subtleBorder),
+        shape = RoundedCornerShape(20.dp),
+        color = IsleColors.surface,
     ) {
         when (val current = result) {
-            null -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
-                        Text(stringResource(R.string.lyrics_loading), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                null -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = IsleColors.accentInteractive)
+                            Text(stringResource(R.string.lyrics_loading), style = MaterialTheme.typography.bodyMedium, color = IsleColors.textSecondary)
+                        }
                     }
                 }
-            }
-            LyricsFetchResult.NotFound -> {
-                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        stringResource(R.string.lyrics_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-            }
-            LyricsFetchResult.Error -> {
-                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LyricsFetchResult.NotFound -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Text(
-                            stringResource(R.string.lyrics_error),
+                            stringResource(R.string.lyrics_empty),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = IsleColors.textSecondary,
                             textAlign = TextAlign.Center,
                         )
-                        TextButton(onClick = { retryNonce++ }, modifier = Modifier.defaultMinSize(minHeight = 48.dp)) {
-                            Text(stringResource(R.string.status_retry))
-                        }
                     }
                 }
-            }
-            is LyricsFetchResult.Found -> {
-                val versions = remember(current.data) { current.data.allVersions() }
-                var versionIndex by remember(track.originalUrl, versions) {
-                    mutableIntStateOf(LyricsStore.getVersionIndex(track.originalUrl).coerceIn(0, versions.lastIndex))
-                }
-                val data = versions[versionIndex]
-                when {
-                    data.instrumental -> {
-                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                LyricsFetchResult.Error -> {
+                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                stringResource(R.string.lyrics_instrumental),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                stringResource(R.string.lyrics_error),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = IsleColors.textSecondary,
                                 textAlign = TextAlign.Center,
                             )
+                            IsleTextButton(onClick = { retryNonce++ }) {
+                                Text(stringResource(R.string.status_retry))
+                            }
                         }
                     }
-                    data.synced.isNotEmpty() -> {
-                        val listState = rememberLazyListState()
-                        val effectivePosMillis = displayPosMillis + offsetMillis + 200L
-                        val activeIndex = remember(data.synced, effectivePosMillis) {
-                            data.synced.indexOfLast { it.timeMillis <= effectivePosMillis }
-                        }
-                        var hasScrolledInitially by remember(track.originalUrl, data) { mutableStateOf(false) }
-                        LaunchedEffect(activeIndex) {
-                            if (activeIndex >= 0) {
-                                val targetIndex = (activeIndex - 2).coerceAtLeast(0)
-                                if (!hasScrolledInitially) {
-                                    hasScrolledInitially = true
-                                    listState.scrollToItem(targetIndex)
-                                } else {
-                                    listState.animateScrollToItem(targetIndex)
-                                }
+                }
+                is LyricsFetchResult.Found -> {
+                    val versions = remember(current.data) { current.data.allVersions() }
+                    var versionIndex by remember(track.originalUrl, versions) {
+                        mutableIntStateOf(LyricsStore.getVersionIndex(track.originalUrl).coerceIn(0, versions.lastIndex))
+                    }
+                    val data = versions[versionIndex]
+                    when {
+                        data.instrumental -> {
+                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    stringResource(R.string.lyrics_instrumental),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = IsleColors.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                )
                             }
                         }
-                        Column(Modifier.fillMaxSize()) {
-                            LazyColumn(
-                                state = listState,
-                                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
-                                contentPadding = PaddingValues(vertical = 20.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                itemsIndexed(data.synced, key = { idx, line -> "$idx:${line.timeMillis}" }) { idx, line ->
-                                    val active = idx == activeIndex
-                                    Text(
-                                        text = line.text,
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                        ),
-                                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(MaterialTheme.shapes.small)
-                                            .combinedClickable(
-                                                onClick = {
-                                                    val seekTargetSecs = ((line.timeMillis - offsetMillis).coerceAtLeast(0L)) / 1000L
-                                                    onSeekTo(seekTargetSecs)
-                                                },
-                                                onLongClick = {
-                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    val snapped = (line.timeMillis - displayPosMillis).coerceIn(-30_000L, 30_000L)
-                                                    offsetMillis = snapped
-                                                    LyricsStore.setOffset(track.originalUrl, snapped)
-                                                },
-                                            )
-                                            .padding(vertical = 4.dp, horizontal = 4.dp),
-                                    )
+                        data.synced.isNotEmpty() -> {
+                            val listState = rememberLazyListState()
+                            val effectivePosMillis = displayPosMillis + offsetMillis + 200L
+                            val activeIndex = remember(data.synced, effectivePosMillis) {
+                                data.synced.indexOfLast { it.timeMillis <= effectivePosMillis }
+                            }
+                            var hasScrolledInitially by remember(track.originalUrl, data) { mutableStateOf(false) }
+                            var autoScrollPaused by remember(track.originalUrl, data) { mutableStateOf(false) }
+                            val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
+                            LaunchedEffect(isUserDragging) {
+                                if (isUserDragging) {
+                                    autoScrollPaused = true
+                                } else if (autoScrollPaused) {
+                                    delay(4_000L)
+                                    autoScrollPaused = false
                                 }
                             }
-                            AnimatedVisibility(
-                                visible = syncExpanded,
-                                enter = expandVertically() + fadeIn(),
-                                exit = shrinkVertically() + fadeOut(),
-                            ) {
-                                Column(Modifier.fillMaxWidth()) {
-                                    HorizontalDivider(color = IsleColors.divider)
-                                    LyricsSyncBar(
-                                        offsetMillis = offsetMillis,
-                                        versionIndex = versionIndex,
-                                        versionCount = versions.size,
-                                        onAdjust = { delta ->
-                                            val next = (offsetMillis + delta).coerceIn(-30_000L, 30_000L)
-                                            offsetMillis = next
-                                            LyricsStore.setOffset(track.originalUrl, next)
-                                        },
-                                        onReset = {
-                                            offsetMillis = 0L
-                                            LyricsStore.setOffset(track.originalUrl, 0L)
-                                        },
-                                        onCycleVersion = {
-                                            val nextIndex = (versionIndex + 1) % versions.size
-                                            versionIndex = nextIndex
-                                            LyricsStore.setVersionIndex(track.originalUrl, nextIndex)
-                                            offsetMillis = 0L
-                                            LyricsStore.setOffset(track.originalUrl, 0L)
-                                        },
-                                    )
-                                }
-                            }
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                val syncLabel = buildString {
-                                    append(stringResource(R.string.lyrics_sync_toggle))
-                                    if (offsetMillis != 0L) {
-                                        append(" · ")
-                                        append(String.format(Locale.ROOT, "%+.1fs", offsetMillis / 1000.0))
-                                    } else if (versionIndex > 0 && versions.size > 1) {
-                                        append(" · ")
-                                        append(stringResource(R.string.lyrics_version_chip, versionIndex + 1, versions.size))
+                            LaunchedEffect(activeIndex, autoScrollPaused) {
+                                if (activeIndex >= 0) {
+                                    val targetIndex = (activeIndex - 2).coerceAtLeast(0)
+                                    if (!hasScrolledInitially) {
+                                        hasScrolledInitially = true
+                                        listState.scrollToItem(targetIndex)
+                                    } else if (!autoScrollPaused) {
+                                        if (motionAllowed) {
+                                            listState.animateScrollToItem(targetIndex)
+                                        } else {
+                                            listState.scrollToItem(targetIndex)
+                                        }
                                     }
                                 }
-                                val hasSyncCustomization = syncExpanded || offsetMillis != 0L || versionIndex > 0
-                                Surface(
-                                    onClick = { syncExpanded = !syncExpanded },
-                                    shape = CircleShape,
-                                    color = if (hasSyncCustomization) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                                    modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+                            }
+                            Column(Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    state = listState,
+                                    modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
+                                    contentPadding = PaddingValues(vertical = 20.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(
-                                        text = syncLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (hasSyncCustomization) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    )
+                                    itemsIndexed(data.synced, key = { idx, line -> "$idx:${line.timeMillis}" }) { idx, line ->
+                                        val active = idx == activeIndex
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .clip(MaterialTheme.shapes.small)
+                                                .combinedClickable(
+                                                    onClick = {
+                                                        val seekTargetSecs = ((line.timeMillis - offsetMillis).coerceAtLeast(0L)) / 1000L
+                                                        onSeekTo(seekTargetSecs)
+                                                    },
+                                                    onLongClick = {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        val snapped = (line.timeMillis - displayPosMillis).coerceIn(-30_000L, 30_000L)
+                                                        offsetMillis = snapped
+                                                        LyricsStore.setOffset(track.originalUrl, snapped)
+                                                        val formatted = String.format(Locale.ROOT, "%+.1fs", snapped / 1000.0)
+                                                        syncFeedback = resources.getString(R.string.lyrics_sync_applied, formatted)
+                                                    },
+                                                )
+                                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            Text(
+                                                text = line.text,
+                                                style = MaterialTheme.typography.bodyLarge.copy(
+                                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                                ),
+                                                color = if (active) IsleColors.onAccentSurface else IsleColors.lyricInactive,
+                                            )
+                                        }
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = syncExpanded,
+                                    enter = if (motionAllowed) expandVertically() + fadeIn() else EnterTransition.None,
+                                    exit = if (motionAllowed) shrinkVertically() + fadeOut() else ExitTransition.None,
+                                ) {
+                                    Column(Modifier.fillMaxWidth()) {
+                                        HorizontalDivider(color = IsleColors.divider)
+                                        LyricsSyncBar(
+                                            offsetMillis = offsetMillis,
+                                            versionIndex = versionIndex,
+                                            versionCount = versions.size,
+                                            onAdjust = { delta ->
+                                                val next = (offsetMillis + delta).coerceIn(-30_000L, 30_000L)
+                                                offsetMillis = next
+                                                LyricsStore.setOffset(track.originalUrl, next)
+                                            },
+                                            onReset = {
+                                                offsetMillis = 0L
+                                                LyricsStore.setOffset(track.originalUrl, 0L)
+                                            },
+                                            onCycleVersion = {
+                                                val nextIndex = (versionIndex + 1) % versions.size
+                                                versionIndex = nextIndex
+                                                LyricsStore.setVersionIndex(track.originalUrl, nextIndex)
+                                                offsetMillis = 0L
+                                                LyricsStore.setOffset(track.originalUrl, 0L)
+                                            },
+                                        )
+                                    }
+                                }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(Modifier.weight(1f).padding(end = 8.dp), contentAlignment = Alignment.CenterStart) {
+                                        if (autoScrollPaused && activeIndex >= 0) {
+                                            Surface(
+                                                onClick = {
+                                                    autoScrollPaused = false
+                                                    val targetIndex = (activeIndex - 2).coerceAtLeast(0)
+                                                    scope.launch {
+                                                        if (motionAllowed) {
+                                                            listState.animateScrollToItem(targetIndex)
+                                                        } else {
+                                                            listState.scrollToItem(targetIndex)
+                                                        }
+                                                    }
+                                                },
+                                                shape = CircleShape,
+                                                color = IsleColors.accentSurface,
+                                                modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                            ) {
+                                                Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = stringResource(R.string.lyrics_jump_to_active),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = IsleColors.onAccentSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        } else if (syncFeedback != null) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = IsleColors.accentSurface,
+                                            ) {
+                                                Text(
+                                                    text = syncFeedback.orEmpty(),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = IsleColors.onAccentSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val syncLabel = buildString {
+                                        append(stringResource(R.string.lyrics_sync_toggle))
+                                        if (offsetMillis != 0L) {
+                                            append(" ")
+                                            append(String.format(Locale.ROOT, "%+.1fs", offsetMillis / 1000.0))
+                                        } else if (versionIndex > 0 && versions.size > 1) {
+                                            append(" ")
+                                            append(stringResource(R.string.lyrics_version_chip, versionIndex + 1, versions.size))
+                                        }
+                                    }
+                                    val hasSyncCustomization = syncExpanded || offsetMillis != 0L || versionIndex > 0
+                                    Surface(
+                                        onClick = { syncExpanded = !syncExpanded },
+                                        shape = CircleShape,
+                                        color = if (hasSyncCustomization) IsleColors.accentSurface else IsleColors.surfaceStrong,
+                                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                                    ) {
+                                        Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = syncLabel,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (hasSyncCustomization) IsleColors.onAccentSurface else IsleColors.textSecondary,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    !data.plain.isNullOrBlank() -> {
-                        Column(
-                            Modifier
-                                .fillMaxSize()
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 20.dp, vertical = 20.dp),
-                        ) {
-                            Text(
-                                text = data.plain,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+                        !data.plain.isNullOrBlank() -> {
+                            Column(
+                                Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                            ) {
+                                Text(
+                                    text = data.plain,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = IsleColors.textPrimary,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LyricsSyncBar(
     offsetMillis: Long,
@@ -1171,21 +1367,21 @@ private fun LyricsSyncBar(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
             text = stringResource(R.string.lyrics_synced_hint),
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+            color = IsleColors.textSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val laterDesc = stringResource(R.string.lyrics_offset_later)
             val earlierDesc = stringResource(R.string.lyrics_offset_earlier)
@@ -1193,72 +1389,67 @@ private fun LyricsSyncBar(
             Surface(
                 onClick = { onAdjust(-500L) },
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                color = IsleColors.surfaceStrong,
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 40.dp)
+                    .defaultMinSize(minHeight = 48.dp)
                     .semantics { contentDescription = laterDesc },
             ) {
-                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
                     Text(
                         text = "-0.5s",
                         style = IsleTypography.tabularTime,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = IsleColors.textPrimary,
                     )
                 }
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (versionCount > 1) {
-                    Surface(
-                        onClick = onCycleVersion,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 40.dp)
-                            .semantics { contentDescription = switchVersionDesc },
-                    ) {
-                        Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = stringResource(R.string.lyrics_version_chip, versionIndex + 1, versionCount),
-                                style = IsleTypography.tabularTime,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
+            if (versionCount > 1) {
+                Surface(
+                    onClick = onCycleVersion,
+                    shape = CircleShape,
+                    color = IsleColors.surfaceStrong,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .semantics { contentDescription = switchVersionDesc },
+                ) {
+                    Box(Modifier.padding(horizontal = 12.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = stringResource(R.string.lyrics_version_chip, versionIndex + 1, versionCount),
+                            style = IsleTypography.tabularTime,
+                            color = IsleColors.textPrimary,
+                        )
                     }
                 }
-                if (offsetMillis != 0L) {
-                    val formatted = String.format(Locale.ROOT, "%+.1fs", offsetMillis / 1000.0)
-                    Surface(
-                        onClick = onReset,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier.defaultMinSize(minHeight = 40.dp),
-                    ) {
-                        Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = stringResource(R.string.lyrics_offset_reset, formatted),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                        }
+            }
+            if (offsetMillis != 0L) {
+                val formatted = String.format(Locale.ROOT, "%+.1fs", offsetMillis / 1000.0)
+                Surface(
+                    onClick = onReset,
+                    shape = CircleShape,
+                    color = IsleColors.accentSurface,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
+                    Box(Modifier.padding(horizontal = 12.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = stringResource(R.string.lyrics_offset_reset, formatted),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = IsleColors.onAccentSurface,
+                        )
                     }
                 }
             }
             Surface(
                 onClick = { onAdjust(500L) },
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                color = IsleColors.surfaceStrong,
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 40.dp)
+                    .defaultMinSize(minHeight = 48.dp)
                     .semantics { contentDescription = earlierDesc },
             ) {
-                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
                     Text(
                         text = "+0.5s",
                         style = IsleTypography.tabularTime,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = IsleColors.textPrimary,
                     )
                 }
             }
