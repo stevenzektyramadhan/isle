@@ -190,9 +190,13 @@ class ExtractorRepository private constructor(
         }.ifEmpty { throw ExtractorError.NoResults }
     } }
 
-    suspend fun fetchRelated(anchor: TrackItem): List<TrackItem> = withContext(Dispatchers.IO) {
-        val titles = mutableSetOf(canonicalTitle(anchor.title))
-        val ids = mutableSetOf<String>()
+    suspend fun fetchRelated(
+        anchor: TrackItem,
+        excludeIds: Set<String> = emptySet(),
+        excludeTitles: Set<String> = emptySet(),
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        val titles = (excludeTitles + canonicalTitle(anchor.title)).toMutableSet()
+        val ids = excludeIds.toMutableSet()
         fun filterUnique(candidates: Sequence<TrackItem>): List<TrackItem> {
             val deduplicated = candidates.filter { track ->
                 val title = canonicalTitle(track.title)
@@ -222,11 +226,15 @@ class ExtractorRepository private constructor(
         val search = "ytsearch50:${anchor.title} ${anchor.artist ?: ""} audio"
         val searchArgs = listOf("--flat-playlist", "--match-filter", "live_status!=is_live", "-j")
         val safeId = anchor.id.matches(Regex("[A-Za-z0-9_-]+"))
-        val raw = if (youtube && safeId) {
+        if (youtube && safeId) {
             try {
-                run("https://www.youtube.com/watch?v=${anchor.id}&list=RD${anchor.id}", listOf("--flat-playlist", "-I", "2:50", "-j"))
-            } catch (_: ExtractorError) { run(search, searchArgs) }
-        } else run(search, searchArgs)
+                val rdRaw = run("https://www.youtube.com/watch?v=${anchor.id}&list=RD${anchor.id}", listOf("--flat-playlist", "-I", "2:50", "-j"))
+                val rdFiltered = filterUnique(rdRaw.lineSequence().mapNotNull(::parseMetadataLine))
+                if (rdFiltered.isNotEmpty()) return@withContext rdFiltered
+            } catch (_: ExtractorError) {
+            }
+        }
+        val raw = run(search, searchArgs)
         filterUnique(raw.lineSequence().mapNotNull(::parseMetadataLine)).ifEmpty { throw ExtractorError.NoResults }
     }
 

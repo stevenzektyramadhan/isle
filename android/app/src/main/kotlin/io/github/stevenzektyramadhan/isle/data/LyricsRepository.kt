@@ -3,7 +3,11 @@ package io.github.stevenzektyramadhan.isle.data
 import io.github.stevenzektyramadhan.isle.data.extractor.SharedHttpClient
 import io.github.stevenzektyramadhan.isle.domain.ExtractorError
 import io.github.stevenzektyramadhan.isle.model.TrackItem
+import java.text.Normalizer
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -67,10 +71,27 @@ internal class LyricsRepository(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsFetchResult>?): Boolean = size > 50
     }
 
+    private data class CleanedMetadata(
+        val title: String,
+        val artist: String?,
+        val artistFromTitle: Boolean,
+    )
+
+    private data class SearchCandidate(
+        val data: LyricsData,
+        val duration: Long?,
+        val durationDiff: Long?,
+        val hasTrackMetadata: Boolean,
+        val titleScore: Int,
+        val artistScore: Int?,
+    )
+
     suspend fun fetchLyrics(track: TrackItem): LyricsFetchResult {
         synchronized(cache) { cache[track.originalUrl] }?.let { return it }
         return withContext(Dispatchers.IO) {
-            val (cleanTitle, cleanArtist) = cleanTrackMetadata(track.title, track.artist)
+            val meta = extractTrackMetadata(track.title, track.artist)
+            val cleanTitle = meta.title
+            val cleanArtist = meta.artist
             if (cleanTitle.isBlank()) return@withContext LyricsFetchResult.NotFound
 
             val query = listOfNotNull(cleanArtist?.takeIf { it.isNotBlank() }, cleanTitle).joinToString(" ")
@@ -99,7 +120,14 @@ internal class LyricsRepository(
                     }
                     val searchDeferred = async {
                         try {
-                            Result.success(parseLrclibSearchCandidates(fetch(searchUrl), track.durationSecs))
+                            Result.success(
+                                parseLrclibSearchCandidates(
+                                    raw = fetch(searchUrl),
+                                    targetDurationSecs = track.durationSecs,
+                                    targetTitle = cleanTitle,
+                                    targetArtist = cleanArtist,
+                                ),
+                            )
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
@@ -129,12 +157,45 @@ internal class LyricsRepository(
                     if (getResult.isFailure && searchResult.isFailure) {
                         return@coroutineScope LyricsFetchResult.Error
                     }
+
+                    val targetDuration = track.durationSecs?.takeIf { it > 0 }
+                    if (!meta.artistFromTitle && targetDuration != null && (cleanTitle.length >= 5 || cleanTitle.contains(' '))) {
+                        val titleSearchUrl = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
+                            .addQueryParameter("q", cleanTitle)
+                            .build()
+                            .toString()
+                        val fallbackCandidates = try {
+                            parseLrclibSearchCandidates(
+                                raw = fetch(titleSearchUrl),
+                                targetDurationSecs = targetDuration,
+                                targetTitle = cleanTitle,
+                                targetArtist = null,
+                                strictDurationOnly = true,
+                            )
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        if (fallbackCandidates.isNotEmpty()) {
+                            val combined = combineVersions(fallbackCandidates)
+                            val found = LyricsFetchResult.Found(combined)
+                            synchronized(cache) { cache[track.originalUrl] = found }
+                            return@coroutineScope found
+                        }
+                    }
+
                     synchronized(cache) { cache[track.originalUrl] = LyricsFetchResult.NotFound }
                     return@coroutineScope LyricsFetchResult.NotFound
                 }
             } else {
                 try {
-                    val candidates = parseLrclibSearchCandidates(fetch(searchUrl), track.durationSecs)
+                    val candidates = parseLrclibSearchCandidates(
+                        raw = fetch(searchUrl),
+                        targetDurationSecs = track.durationSecs,
+                        targetTitle = cleanTitle,
+                        targetArtist = null,
+                    )
                     val result = if (candidates.isNotEmpty()) {
                         LyricsFetchResult.Found(combineVersions(candidates))
                     } else {
@@ -169,9 +230,13 @@ internal class LyricsRepository(
     private fun versionKey(data: LyricsData): Triple<Long?, Int, String?> =
         Triple(data.synced.firstOrNull()?.timeMillis?.div(250L), data.synced.size, data.plain?.take(40))
 
-    internal fun cleanTrackMetadata(title: String, artist: String?): Pair<String, String?> {
+    internal fun cleanTrackMetadata(title: String, artist: String?): Pair<String, String?> =
+        extractTrackMetadata(title, artist).let { it.title to it.artist }
+
+    private fun extractTrackMetadata(title: String, artist: String?): CleanedMetadata {
         var cleanedTitle = title
             .replace(TRAILING_PIPE_REGEX, "")
+            .replace(TRAILING_SLASH_REGEX, "")
             .replace(BRACKET_NOISE_REGEX, "")
             .replace(MULTI_SPACE_REGEX, " ")
             .trim()
@@ -180,24 +245,93 @@ internal class LyricsRepository(
 
         var cleanedArtist = artist
             ?.replace(TOPIC_SUFFIX_REGEX, "")
+            ?.replace(OFFICIAL_SUFFIX_REGEX, "")
             ?.replace(MULTI_SPACE_REGEX, " ")
             ?.trim()
+            ?.let { if (it.length >= 7 && it.endsWith("VEVO", ignoreCase = true)) it.dropLast(4).trim() else it }
             ?.takeIf { it.isNotEmpty() }
 
+        var artistFromTitle = false
         val dashParts = cleanedTitle.split(DASH_SPLIT_REGEX, limit = 2)
         if (dashParts.size == 2) {
             val left = dashParts[0].trim().trimStart('@').trim()
             val right = dashParts[1].trim()
             if (left.isNotEmpty() && right.isNotEmpty()) {
-                if (cleanedArtist == null || !cleanedTitle.contains(cleanedArtist, ignoreCase = true) || left.equals(cleanedArtist, ignoreCase = true)) {
+                val normArtist = cleanedArtist?.let(::normalizeForMatch)
+                val normLeft = normalizeForMatch(left)
+                val normRight = normalizeForMatch(right)
+                val rightMatchesArtist = normArtist != null &&
+                    (normRight == normArtist || (normRight.length >= 3 && normArtist.contains(normRight) && (normLeft.isEmpty() || !normArtist.contains(normLeft))))
+                if (rightMatchesArtist && normLeft != normArtist) {
+                    cleanedTitle = left
+                    artistFromTitle = true
+                } else if (cleanedArtist == null || !cleanedTitle.contains(cleanedArtist, ignoreCase = true) || left.equals(cleanedArtist, ignoreCase = true)) {
                     cleanedArtist = left
                     cleanedTitle = right
+                    artistFromTitle = true
                 }
             }
         }
+        val withoutFeat = cleanedTitle.replace(TRAILING_FEAT_REGEX, "").trim()
+        if (withoutFeat.isNotEmpty()) cleanedTitle = withoutFeat
         cleanedArtist = cleanedArtist?.trimStart('@')?.trim()?.takeIf { it.isNotEmpty() }
 
-        return cleanedTitle to cleanedArtist
+        return CleanedMetadata(cleanedTitle, cleanedArtist, artistFromTitle)
+    }
+
+    internal fun normalizeForMatch(raw: String): String =
+        Normalizer.normalize(raw, Normalizer.Form.NFKD)
+            .replace(DIACRITICS_REGEX, "")
+            .lowercase(Locale.ROOT)
+            .replace(BRACKET_NOISE_REGEX, " ")
+            .replace(TRAILING_FEAT_REGEX, " ")
+            .replace(NON_ALNUM_REGEX, " ")
+            .trim()
+
+    internal fun titleSimilarity(target: String, candidate: String): Int {
+        val normTarget = normalizeForMatch(target)
+        if (normTarget.isEmpty()) return 0
+        val normCandidate = normalizeForMatch(candidate)
+        val normStrippedCandidate = normalizeForMatch(candidate.replace(CANDIDATE_EDITION_SUFFIX_REGEX, "").trim())
+        return max(
+            scoreNormalizedTitle(normTarget, normCandidate),
+            scoreNormalizedTitle(normTarget, normStrippedCandidate),
+        )
+    }
+
+    private fun scoreNormalizedTitle(target: String, candidate: String): Int {
+        if (target.isEmpty() || candidate.isEmpty()) return 0
+        if (target == candidate) return 100
+        val shorter = if (target.length <= candidate.length) target else candidate
+        val longer = if (target.length <= candidate.length) candidate else target
+        val wholeWordContained = " $longer ".contains(" $shorter ")
+        val proportionalSubstring = shorter.length >= 4 &&
+            shorter.length.toDouble() / longer.length >= 0.5 &&
+            longer.contains(shorter)
+        if (wholeWordContained || proportionalSubstring) return 80
+
+        val targetTokens = target.split(' ').toSet()
+        val candidateTokens = candidate.split(' ').toSet()
+        val overlap = targetTokens.intersect(candidateTokens).size
+        if (overlap == 0) return 0
+        val f1 = (2.0 * overlap) / (targetTokens.size + candidateTokens.size)
+        return (f1 * 100.0).toInt()
+    }
+
+    internal fun artistSimilarity(target: String, candidate: String): Int {
+        val normTarget = normalizeForMatch(target)
+        val normCandidate = normalizeForMatch(candidate)
+        if (normTarget.isEmpty() || normCandidate.isEmpty()) return 0
+        if (normTarget == normCandidate) return 100
+        val shorter = if (normTarget.length <= normCandidate.length) normTarget else normCandidate
+        val longer = if (normTarget.length <= normCandidate.length) normCandidate else normTarget
+        if (shorter.length >= 3 && longer.contains(shorter)) return 85
+
+        val targetTokens = normTarget.split(' ').toSet()
+        val candidateTokens = normCandidate.split(' ').toSet()
+        val overlap = targetTokens.intersect(candidateTokens).size
+        val ratio = overlap.toDouble() / min(targetTokens.size, candidateTokens.size)
+        return if (ratio >= 0.5) (ratio * 80.0).toInt() else 0
     }
 
     internal fun parseLrclibGetResponse(raw: String): LyricsData? {
@@ -212,35 +346,107 @@ internal class LyricsRepository(
     internal fun parseLrclibSearchResponse(raw: String, targetDurationSecs: Long?): LyricsData? =
         parseLrclibSearchCandidates(raw, targetDurationSecs).firstOrNull()
 
-    internal fun parseLrclibSearchCandidates(raw: String, targetDurationSecs: Long?): List<LyricsData> {
+    internal fun parseLrclibSearchCandidates(
+        raw: String,
+        targetDurationSecs: Long?,
+        targetTitle: String? = null,
+        targetArtist: String? = null,
+        strictDurationOnly: Boolean = false,
+    ): List<LyricsData> {
         val array = try {
             json.parseToJsonElement(raw) as? JsonArray
         } catch (_: IllegalArgumentException) {
             null
         } ?: return emptyList()
+
+        val hasTargetDuration = targetDurationSecs != null && targetDurationSecs > 0
         val candidates = array.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
             val data = parseLyricsObject(obj) ?: return@mapNotNull null
             val duration = (obj["duration"] as? JsonPrimitive)?.doubleOrNull?.toLong()
-            Triple(data, duration, data.synced.isNotEmpty())
+            val durationDiff = if (hasTargetDuration && duration != null) abs(duration - targetDurationSecs!!) else null
+            val candTrack = ((obj["trackName"] ?: obj["name"]) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            val candArtist = (obj["artistName"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+            if (targetTitle != null && candTrack != null) {
+                val minTitleScore = if (strictDurationOnly) 80 else 50
+                var titleScore = titleSimilarity(targetTitle, candTrack)
+                var artistScore = if (!targetArtist.isNullOrBlank() && candArtist != null) {
+                    artistSimilarity(targetArtist, candArtist)
+                } else {
+                    null
+                }
+
+                if (titleScore < minTitleScore || (artistScore != null && artistScore < 50)) {
+                    if (!targetArtist.isNullOrBlank() && candArtist != null) {
+                        val swappedTitle = titleSimilarity(targetArtist, candTrack)
+                        val swappedArtist = titleSimilarity(targetTitle, candArtist)
+                        if (swappedTitle >= 60 && swappedArtist >= 60) {
+                            titleScore = swappedTitle
+                            artistScore = swappedArtist
+                        } else {
+                            return@mapNotNull null
+                        }
+                    } else {
+                        return@mapNotNull null
+                    }
+                }
+
+                if (strictDurationOnly && hasTargetDuration && (durationDiff == null || durationDiff > 15L)) {
+                    return@mapNotNull null
+                }
+
+                if (!strictDurationOnly && durationDiff != null && durationDiff > 45L) {
+                    val exactMatch = titleScore == 100 &&
+                        (targetArtist.isNullOrBlank() || candArtist == null || (artistScore ?: 0) >= 85)
+                    if (!exactMatch) return@mapNotNull null
+                }
+
+                SearchCandidate(
+                    data = data,
+                    duration = duration,
+                    durationDiff = durationDiff,
+                    hasTrackMetadata = true,
+                    titleScore = titleScore,
+                    artistScore = artistScore,
+                )
+            } else {
+                SearchCandidate(
+                    data = data,
+                    duration = duration,
+                    durationDiff = durationDiff,
+                    hasTrackMetadata = false,
+                    titleScore = 0,
+                    artistScore = null,
+                )
+            }
         }
         if (candidates.isEmpty()) return emptyList()
 
-        val durationMatched = if (targetDurationSecs != null && targetDurationSecs > 0) {
-            candidates.filter { (_, dur, _) -> dur == null || abs(dur - targetDurationSecs) <= 15L }
-                .ifEmpty { candidates }
+        val anyMetadataChecked = targetTitle != null && candidates.any { it.hasTrackMetadata }
+        val pool = if (hasTargetDuration && !anyMetadataChecked) {
+            candidates.filter { it.durationDiff == null || it.durationDiff <= 15L }.ifEmpty { candidates }
         } else {
             candidates
         }
 
-        val sorted = durationMatched
+        val sorted = pool
             .sortedWith(
-                compareByDescending<Triple<LyricsData, Long?, Boolean>> { it.third }
-                    .thenBy { (_, dur, _) ->
-                        if (targetDurationSecs != null && dur != null) abs(dur - targetDurationSecs) else Long.MAX_VALUE
-                    },
+                compareByDescending<SearchCandidate> { candidate ->
+                    if (!candidate.hasTrackMetadata || targetTitle == null) {
+                        2
+                    } else if (candidate.titleScore >= 90 && (candidate.artistScore == null || candidate.artistScore >= 80)) {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                    .thenByDescending { it.durationDiff == null || it.durationDiff <= 15L }
+                    .thenByDescending { it.data.synced.isNotEmpty() }
+                    .thenByDescending { it.titleScore + (it.artistScore ?: 0) }
+                    .thenBy { it.durationDiff ?: Long.MAX_VALUE },
             )
-            .map { it.first }
+            .map { it.data }
 
         val seen = mutableSetOf<Triple<Long?, Int, String?>>()
         val distinct = mutableListOf<LyricsData>()
@@ -294,12 +500,18 @@ internal class LyricsRepository(
         val LRC_TIME_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?]""")
         val LRC_OFFSET_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
         val TRAILING_PIPE_REGEX = Regex("""\s*\|.*$""")
+        val TRAILING_SLASH_REGEX = Regex("""\s+//.*$""")
         val BRACKET_NOISE_REGEX = Regex(
-            """\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer|mv)|lyric\s*video|lyrics?|audio|visualizer|hd|4k|uhd|m/?v|live(?:\s+at\b[^\)\]]*)?|remastered(?:\s+\d{4})?|explicit|clean|feat\.?[^\)\]]*|ft\.?[^\)\]]*)\s*[\)\]]""",
+            """\s*[\(\[]\s*(?:official(?:\s+(?:(?:music|album)\s*)?(?:video|audio|lyric\s*video|visualizer|mv|clip))?|music\s*video|lyrics?\s*video|(?:[a-z0-9]+\s+)?lirik(?:\s+(?:lagu|video|terjemahan))?(?:\s*(?:&|dan|\+)\s*terjemahan(?:\s+indonesia)?)?|terjemahan(?:\s+indonesia)?|indo(?:nesia)?\s+sub|sub\s+indo|color\s+coded[^\)\]]*|(?:with|w/)\s+lyrics|lyrics?|audio|visualizer|hd|4k|uhd|m/?v|karaoke|cover(?:\s+by[^\)\]]*)?|slowed(?:\s*(?:\+|&|and)\s*reverb)?|sped\s*up|speed\s*up|nightcore|8d(?:\s+audio)?|bass\s*boosted|acoustic(?:\s+version)?|ost[^\)\]]*|full\s*(?:album|song|audio|version)?|live(?:\s+at\b[^\)\]]*)?|remastered(?:\s+\d{4})?|explicit|clean|prod\.?[^\)\]]*|feat\.?[^\)\]]*|ft\.?[^\)\]]*)\s*[\)\]]""",
             RegexOption.IGNORE_CASE,
         )
+        val TRAILING_FEAT_REGEX = Regex("""\s+(?:feat\.?|ft\.?)\s+.+$""", RegexOption.IGNORE_CASE)
         val TOPIC_SUFFIX_REGEX = Regex("""\s*-\s*Topic$""", RegexOption.IGNORE_CASE)
-        val DASH_SPLIT_REGEX = Regex("""\s+[-–—]\s+""")
+        val OFFICIAL_SUFFIX_REGEX = Regex("""\s+official(?:\s+(?:channel|music))?$""", RegexOption.IGNORE_CASE)
+        val CANDIDATE_EDITION_SUFFIX_REGEX = Regex("""\s*[-–—]\s*(?:remastered(?:\s+\d{4})?|radio\s+edit|live(?:\s+.*)?|acoustic(?:\s+version)?)$""", RegexOption.IGNORE_CASE)
+        val DASH_SPLIT_REGEX = Regex("""\s+[-–—~]\s+""")
         val MULTI_SPACE_REGEX = Regex("""\s{2,}""")
+        val DIACRITICS_REGEX = Regex("""\p{Mn}+""")
+        val NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]+""")
     }
 }

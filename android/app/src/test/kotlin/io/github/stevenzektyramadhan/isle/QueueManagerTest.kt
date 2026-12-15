@@ -143,4 +143,56 @@ class QueueManagerTest {
         assertEquals(Advance.Play(a, Origin.Automatic()), q.advance(Origin.Automatic(), false, RepeatMode.ALL))
         assertEquals(listOf("b"), q.queue.map { it.id })
     }
+
+    @Test fun continuousAutoplayRefetchesFromLastTrackUntilNoUnseenTracksRemain() {
+        val q = QueueManager()
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        q.acceptInput(listOf(a))
+
+        assertEquals(Advance.Fetch(a), q.advance(Origin.Automatic(), true))
+        assertEquals(
+            Advance.Play(b, Origin.Automatic(true)),
+            q.completeAutoplay(Related.Tracks(listOf(a, b)), Origin.Automatic()),
+        )
+        assertEquals(a, q.anchor)
+        assertTrue(q.autoplayFetched)
+        assertFalse(q.autoplayExhausted)
+
+        assertEquals(Advance.Fetch(b), q.advance(Origin.Automatic(), true))
+        assertEquals(
+            Advance.Play(c, Origin.Automatic(true)),
+            q.completeAutoplay(Related.Tracks(listOf(a, b, c)), Origin.Automatic()),
+        )
+        assertEquals(b, q.anchor)
+        assertFalse(q.autoplayExhausted)
+
+        assertEquals(Advance.Fetch(c), q.advance(Origin.Automatic(), true))
+        assertEquals(
+            Advance.Stopped,
+            q.completeAutoplay(Related.Tracks(listOf(a, b, c)), Origin.Automatic()),
+        )
+        assertTrue(q.autoplayExhausted)
+        assertEquals(Advance.Stopped, q.advance(Origin.Automatic(), true))
+    }
+
+    @Test fun manualEnqueueAndPlayNextClearAutoplayExhausted() {
+        val q = QueueManager()
+        val (a, b, c) = listOf(track("a"), track("b"), track("c"))
+        q.acceptInput(listOf(a))
+        assertEquals(Advance.Fetch(a), q.advance(Origin.Automatic(), true))
+        assertEquals(Advance.Stopped, q.completeAutoplay(Related.NoResults, Origin.Automatic()))
+        assertTrue(q.autoplayExhausted)
+
+        q.enqueue(b)
+        assertFalse(q.autoplayExhausted)
+        assertEquals(Advance.Play(b, Origin.Automatic()), q.advance(Origin.Automatic(), true))
+        assertEquals(Advance.Fetch(b), q.advance(Origin.Automatic(), true))
+        assertEquals(Advance.Stopped, q.completeAutoplay(Related.NoResults, Origin.Automatic()))
+        assertTrue(q.autoplayExhausted)
+
+        q.playNext(c)
+        assertFalse(q.autoplayExhausted)
+        assertEquals(Advance.Play(c, Origin.Automatic()), q.advance(Origin.Automatic(), true))
+        assertEquals(Advance.Fetch(c), q.advance(Origin.Automatic(), true))
+    }
 }

@@ -29,6 +29,8 @@ class QueueManager {
     private val past = ArrayDeque<TrackItem>()
     private val ids = mutableSetOf<String>()
     private val titles = mutableSetOf<String>()
+    private val fetchedAnchors = mutableSetOf<String>()
+    private var pendingFetchAnchor: TrackItem? = null
 
     val queue: List<TrackItem> get() = upcoming.toList()
     val history: List<TrackItem> get() = past.toList()
@@ -40,6 +42,8 @@ class QueueManager {
         private set
     var autoplayFetched: Boolean = false
         private set
+    var autoplayExhausted: Boolean = false
+        private set
     var consecutiveErrors: Int = 0
         private set
 
@@ -50,7 +54,10 @@ class QueueManager {
         anchor = first
         ids.clear()
         titles.clear()
+        fetchedAnchors.clear()
+        pendingFetchAnchor = null
         autoplayFetched = false
+        autoplayExhausted = false
         current?.let(::pushHistory)
         upcoming.clear()
         upcoming.addAll(tracks.drop(1))
@@ -62,8 +69,8 @@ class QueueManager {
 
     fun clearQueue() { upcoming.clear() }
 
-    fun playNext(track: TrackItem) { upcoming.addFirst(track) }
-    fun enqueue(track: TrackItem) { upcoming.addLast(track) }
+    fun playNext(track: TrackItem) { autoplayExhausted = false; upcoming.addFirst(track) }
+    fun enqueue(track: TrackItem) { autoplayExhausted = false; upcoming.addLast(track) }
 
     fun playAt(index: Int): TrackItem? {
         if (index !in upcoming.indices) return null
@@ -89,12 +96,19 @@ class QueueManager {
     }
     fun restore(track: TrackItem?, tracks: List<TrackItem>) {
         upcoming.clear(); upcoming.addAll(tracks); past.clear(); ids.clear(); titles.clear()
-        current = null; anchor = track; autoplayFetched = false; consecutiveErrors = 0
+        fetchedAnchors.clear(); pendingFetchAnchor = null
+        current = null; anchor = track; autoplayFetched = false; autoplayExhausted = false; consecutiveErrors = 0
         track?.let(::activate)
     }
 
     /** Stop playback without resetting the queue, history or autoplay session. */
     fun stop() { current = null }
+
+    fun nextAutoplayAnchor(lastTrack: TrackItem? = current): TrackItem? {
+        if (autoplayExhausted) return null
+        val candidate = if (!autoplayFetched) anchor else (lastTrack ?: anchor)
+        return candidate?.takeIf { it.id !in fetchedAnchors }
+    }
 
     fun previous(): TrackItem? {
         resetErrors()
@@ -114,7 +128,8 @@ class QueueManager {
                 }
             }
         }
-        current?.let(::pushHistory)
+        val previousCurrent = current
+        previousCurrent?.let(::pushHistory)
         current = null
         val next = upcoming.removeFirstOrNull()
         if (next != null) return Advance.Play(activate(next), origin)
@@ -125,29 +140,41 @@ class QueueManager {
             if (restarted != null) return Advance.Play(activate(restarted), origin)
         }
         val mixLoaded = origin is Origin.Automatic && origin.radioMixLoaded
-        val sessionAnchor = anchor
-        return if (!mixLoaded && autoplayEnabled && !autoplayFetched && sessionAnchor != null) {
-            Advance.Fetch(sessionAnchor)
+        val fetchAnchor = nextAutoplayAnchor(previousCurrent)
+        return if (!mixLoaded && autoplayEnabled && fetchAnchor != null) {
+            pendingFetchAnchor = fetchAnchor
+            Advance.Fetch(fetchAnchor)
         } else Advance.Stopped
     }
 
     /** Complete a requested fetch only if it still belongs to the current session/advance. */
-    fun completeAutoplay(result: Related, origin: Origin): Advance = when (result) {
-        Related.Failure -> Advance.LookupFailed
-        Related.NoResults -> {
-            autoplayFetched = true
-            Advance.Stopped
-        }
-        is Related.Tracks -> {
-            autoplayFetched = true
-            upcoming.addAll(result.tracks.filter { it.id !in ids && canonicalTitle(it.title) !in titles })
-            val next = upcoming.removeFirstOrNull()
-            if (next == null) Advance.Stopped else {
-                val nextOrigin = when (origin) {
-                    Origin.Manual -> Origin.Manual
-                    is Origin.Automatic -> Origin.Automatic(radioMixLoaded = true)
+    fun completeAutoplay(result: Related, origin: Origin): Advance {
+        val fetched = pendingFetchAnchor ?: anchor
+        pendingFetchAnchor = null
+        return when (result) {
+            Related.Failure -> Advance.LookupFailed
+            Related.NoResults -> {
+                autoplayFetched = true
+                autoplayExhausted = true
+                fetched?.id?.let(fetchedAnchors::add)
+                Advance.Stopped
+            }
+            is Related.Tracks -> {
+                autoplayFetched = true
+                fetched?.id?.let(fetchedAnchors::add)
+                upcoming.addAll(result.tracks.filter { it.id !in ids && canonicalTitle(it.title) !in titles })
+                val next = upcoming.removeFirstOrNull()
+                if (next == null) {
+                    autoplayExhausted = true
+                    Advance.Stopped
+                } else {
+                    if (fetched != null) anchor = fetched
+                    val nextOrigin = when (origin) {
+                        Origin.Manual -> Origin.Manual
+                        is Origin.Automatic -> Origin.Automatic(radioMixLoaded = true)
+                    }
+                    Advance.Play(activate(next), nextOrigin)
                 }
-                Advance.Play(activate(next), nextOrigin)
             }
         }
     }

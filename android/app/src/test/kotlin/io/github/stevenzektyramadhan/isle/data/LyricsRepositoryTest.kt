@@ -118,4 +118,100 @@ class LyricsRepositoryTest {
         assertEquals("Version C", versions[1].synced.single().text)
         assertEquals("Version B", versions[2].synced.single().text)
     }
+
+    @Test fun rejectsWrongSongAndWrongArtistSearchCandidates() = runBlocking {
+        val repo = LyricsRepository { url ->
+            if (url.contains("/api/get")) {
+                "null"
+            } else {
+                """
+                [
+                  {"trackName": "Completely Different Song", "artistName": "Coldplay", "duration": 200, "syncedLyrics": "[00:05.00]Wrong track"},
+                  {"trackName": "Yellow", "artistName": "Other Band", "duration": 200, "syncedLyrics": "[00:05.00]Wrong artist"}
+                ]
+                """.trimIndent()
+            }
+        }
+        val track = TrackItem("id3", "Coldplay - Yellow", "Coldplay", "https://youtube.com/watch?v=id3", 200)
+        assertEquals(LyricsFetchResult.NotFound, repo.fetchLyrics(track))
+    }
+
+    @Test fun prefersMatchingTitleAndArtistOverUnrelatedSyncedOrCloserDuration() {
+        val raw = """
+            [
+              {"trackName": "Wrong Song", "artistName": "Wrong Artist", "duration": 200, "syncedLyrics": "[00:05.00]Wrong synced"},
+              {"trackName": "Yellow", "artistName": "Coldplay", "duration": 208, "plainLyrics": "Look at the stars"},
+              {"trackName": "Yellow", "artistName": "Coldplay", "duration": 210, "syncedLyrics": "[00:10.00]Look at the stars"}
+            ]
+        """.trimIndent()
+        val candidates = LyricsRepository().parseLrclibSearchCandidates(
+            raw = raw,
+            targetDurationSecs = 200L,
+            targetTitle = "Yellow",
+            targetArtist = "Coldplay",
+        )
+        assertEquals(2, candidates.size)
+        assertEquals("Look at the stars", candidates.first().synced.single().text)
+    }
+
+    @Test fun cleansReversedYoutubeTitleIndonesianNoiseAndArtistSuffixes() {
+        val repo = LyricsRepository()
+        val (title1, artist1) = repo.cleanTrackMetadata("Yellow - Coldplay (Official Lyric Video)", "Coldplay - Topic")
+        assertEquals("Yellow", title1)
+        assertEquals("Coldplay", artist1)
+
+        val (title2, artist2) = repo.cleanTrackMetadata("Tulus - Hati-Hati di Jalan (Lirik Lagu & Terjemahan) [Slowed + Reverb]", "Lirik Channel")
+        assertEquals("Hati-Hati di Jalan", title2)
+        assertEquals("Tulus", artist2)
+
+        val (title3, artist3) = repo.cleanTrackMetadata("Fix You feat. Someone // Live", "ColdplayVEVO")
+        assertEquals("Fix You", title3)
+        assertEquals("Coldplay", artist3)
+
+        val (title4, artist4) = repo.cleanTrackMetadata("Every Summertime", "NIKI Official")
+        assertEquals("Every Summertime", title4)
+        assertEquals("NIKI", artist4)
+    }
+
+    @Test fun uploaderChannelFallbackSearchesTitleOnlyWithStrictDuration() = runBlocking {
+        val requestedUrls = mutableListOf<String>()
+        val repo = LyricsRepository { url ->
+            requestedUrls.add(url)
+            when {
+                url.contains("/api/get") -> "null"
+                url.contains("Lirik") -> "[]"
+                else -> """
+                    [
+                      {"trackName": "Hati-Hati di Jalan", "artistName": "Tulus", "duration": 320, "syncedLyrics": "[00:10.00]Wrong duration"},
+                      {"trackName": "Hati-Hati di Jalan", "artistName": "Tulus", "duration": 242, "syncedLyrics": "[00:10.00]Perjalanan ini"}
+                    ]
+                """.trimIndent()
+            }
+        }
+        val track = TrackItem("id4", "Hati-Hati di Jalan (Lirik Lagu)", "Lirik Indo Channel", "https://youtube.com/watch?v=id4", 240)
+        val found = repo.fetchLyrics(track) as LyricsFetchResult.Found
+        assertEquals("Perjalanan ini", found.data.synced.single().text)
+        assertTrue(requestedUrls.any { it.contains("/api/search") && !it.contains("Lirik") })
+
+        val badDurationOnlyRepo = LyricsRepository { url ->
+            if (url.contains("/api/get") || url.contains("Lirik")) "null"
+            else """[{"trackName": "Hati-Hati di Jalan", "artistName": "Tulus", "duration": 320, "syncedLyrics": "[00:10.00]Wrong duration"}]"""
+        }
+        val track2 = TrackItem("id5", "Hati-Hati di Jalan (Lirik Lagu)", "Lirik Indo Channel", "https://youtube.com/watch?v=id5", 240)
+        assertEquals(LyricsFetchResult.NotFound, badDurationOnlyRepo.fetchLyrics(track2))
+    }
+
+    @Test fun matchesReversedTitleArtistFromUnrelatedChannelAndCleansRealDevicePatterns() = runBlocking {
+        val repo = LyricsRepository { url ->
+            if (url.contains("/api/get")) "null"
+            else """[{"trackName": "Nuansa Bening", "artistName": "Vidi Aldiano", "duration": 269, "syncedLyrics": "[00:12.00]Oh tiada yang hebat"}]"""
+        }
+        val track = TrackItem("id6", "Nuansa Bening - Vidi Aldiano | Lirik Video", "YourLyrics", "https://youtube.com/watch?v=id6", 269)
+        val found = repo.fetchLyrics(track) as LyricsFetchResult.Found
+        assertEquals("Oh tiada yang hebat", found.data.synced.single().text)
+
+        assertEquals("About You" to "The 1975", repo.cleanTrackMetadata("The 1975 - About You (Official)", "The 1975"))
+        assertEquals("Halu" to "Feby Putri NC", repo.cleanTrackMetadata("Halu - Feby Putri (Official Lyric Video)", "Feby Putri NC"))
+        assertEquals("Symphoni Yang Indah" to "Once", repo.cleanTrackMetadata("Once ~ Symphoni Yang Indah (POD LIRIK)", "POD Lirik"))
+    }
 }

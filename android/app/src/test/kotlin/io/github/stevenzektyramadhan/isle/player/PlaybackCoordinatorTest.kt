@@ -719,7 +719,7 @@ class PlaybackCoordinatorTest {
         coordinator.ended(coordinator.generation)
         coordinator.settled()
         assertEquals(listOf("a", "b"), output.installed)
-        assertEquals(1, relatedCalls)
+        assertEquals(2, relatedCalls)
         assertEquals("a", coordinator.state.value.autoplayAnchor?.id)
         assertTrue(coordinator.state.value.autoplayFetched)
         assertFalse(output.playing)
@@ -1140,6 +1140,85 @@ class PlaybackCoordinatorTest {
             assertEquals(listOf("z", "z"), output.installed)
             assertNull(coordinator.state.value.statusMessage)
             assertNull(coordinator.state.value.statusDetail)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun stoppedOrLookupFailedRetainsLastTrackForReplayAndPersistsSession() = runBlocking {
+        val store = LibraryStore(PlayerSettings(autoplayEnabled = false))
+        val output = Output()
+        val coordinator = PlaybackCoordinator(repository(), this, output, settings = store, timing = Timing({ 0L }, {}))
+        try {
+            yield()
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            assertEquals("z", coordinator.state.value.currentTrack?.id)
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            yield()
+            assertFalse(output.playing)
+            assertEquals("z", coordinator.state.value.currentTrack?.id)
+            assertEquals("z", store.saved.session?.current?.id)
+
+            coordinator.dispatch(PlayerCommand.Play)
+            coordinator.settled()
+            assertTrue(output.playing)
+            assertEquals(listOf("z", "z"), output.installed)
+        } finally { coordinator.release() }
+
+        val failingRepo = ExtractorRepository { target, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args || target.startsWith("ytsearch50:") -> throw ExtractorError.Failed
+                else -> track("a", "Alpha")
+            }
+        }
+        val store2 = LibraryStore(PlayerSettings(autoplayEnabled = true))
+        val output2 = Output()
+        val coordinator2 = PlaybackCoordinator(failingRepo, this, output2, settings = store2, timing = Timing({ 0L }, {}))
+        try {
+            yield()
+            coordinator2.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator2.settled()
+            assertEquals("a", coordinator2.state.value.currentTrack?.id)
+            coordinator2.ended(coordinator2.generation)
+            coordinator2.settled()
+            withTimeout(1_000) { while (store2.saved.session?.current?.id != "a") delay(5) }
+            assertFalse(output2.playing)
+            assertEquals("a", coordinator2.state.value.currentTrack?.id)
+            assertEquals("Autoplay lookup failed", coordinator2.state.value.statusMessage)
+            assertEquals("a", store2.saved.session?.current?.id)
+        } finally { coordinator2.release() }
+    }
+
+    @Test fun continuousAutoplayRefillsAcrossBatchesWhenNewTracksAvailable() = runBlocking {
+        var relatedCalls = 0
+        val source = ExtractorRepository { target, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/stream"}"""
+                "-I" in args -> {
+                    relatedCalls++
+                    if (target.contains("v=a")) tracks("a" to "Alpha", "b" to "Beta")
+                    else tracks("b" to "Beta", "c" to "Gamma")
+                }
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("song"))
+            coordinator.settled()
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+
+            coordinator.ended(coordinator.generation)
+            coordinator.settled()
+            assertEquals("c", coordinator.state.value.currentTrack?.id)
+            assertEquals(listOf("a", "b", "c"), output.installed)
+            assertEquals(2, relatedCalls)
+            assertTrue(output.playing)
         } finally { coordinator.release() }
     }
 }
