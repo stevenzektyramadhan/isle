@@ -303,14 +303,27 @@ internal class PlaybackCoordinator(
         when (action) {
             is QueueManager.Advance.Play -> activate(action.track, action.origin, current, prepared)
             is QueueManager.Advance.Fetch -> {
-                val result = try { QueueManager.Related.Tracks(if (radio?.first == action.anchor) radio.second else timing.measure(Timing.Stage.RADIO_LOOKUP) { extractor.fetchRelated(action.anchor) }) }
+                val result = try {
+                    QueueManager.Related.Tracks(
+                        if (radio?.first == action.anchor) radio.second
+                        else timing.measure(Timing.Stage.RADIO_LOOKUP) {
+                            extractor.fetchRelated(action.anchor, queue.attemptedIds, queue.attemptedTitles)
+                        },
+                    )
+                }
                 catch (_: ExtractorError.NoResults) { QueueManager.Related.NoResults }
                 catch (_: ExtractorError) { QueueManager.Related.Failure }
                 if (current != generation) return
                 handleAdvance(queue.completeAutoplay(result, nextOrigin), nextOrigin, current)
             }
-            QueueManager.Advance.Stopped -> halt(if (state.value.autoplayEnabled && queue.autoplayFetched) "Autoplay exhausted" else null)
-            QueueManager.Advance.LookupFailed -> halt("Autoplay lookup failed")
+            QueueManager.Advance.Stopped -> {
+                if (queue.current == null) queue.previous()
+                halt(if (state.value.autoplayEnabled && (queue.autoplayExhausted || queue.autoplayFetched)) "Autoplay exhausted" else null)
+            }
+            QueueManager.Advance.LookupFailed -> {
+                if (queue.current == null) queue.previous()
+                halt("Autoplay lookup failed")
+            }
             QueueManager.Advance.RepeatedErrors -> halt("Playback stopped: repeated errors")
         }
     }
@@ -482,14 +495,18 @@ internal class PlaybackCoordinator(
         if (!state.value.isPlaying || state.value.isLoading) return
         val head = queue.queue.firstOrNull()
         if (head == null && state.value.repeatMode != RepeatMode.OFF) return
-        if (head == null && state.value.autoplayEnabled && !queue.autoplayFetched) {
-            val anchor = queue.anchor ?: return
-            if (prefetch?.isActive == true || preparedRadio?.first == anchor) return
+        val radioAnchor = if (head == null && state.value.autoplayEnabled) queue.nextAutoplayAnchor() else null
+        if (radioAnchor != null) {
+            if (prefetch?.isActive == true || preparedRadio?.first == radioAnchor) return
+            val excludeIds = queue.attemptedIds
+            val excludeTitles = queue.attemptedTitles
             prefetch = scope.launch {
                 try {
-                    val tracks = timing.measure(Timing.Stage.RADIO_LOOKUP) { extractor.fetchRelated(anchor) }
+                    val tracks = timing.measure(Timing.Stage.RADIO_LOOKUP) {
+                        extractor.fetchRelated(radioAnchor, excludeIds, excludeTitles)
+                    }
                     ensureActive()
-                    preparedRadio = anchor to tracks
+                    preparedRadio = radioAnchor to tracks
                 } catch (_: ExtractorError) { timing.prefetch(Timing.PrefetchOutcome.FAILURE) }
             }
             return

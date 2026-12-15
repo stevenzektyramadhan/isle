@@ -388,4 +388,22 @@ broken
         val longOnlyRepo = ExtractorRepository(newPipeRelated = { listOf(longTrack) }) { _, _ -> "" }
         assertEquals(listOf("long1"), longOnlyRepo.fetchRelated(anchor).map { it.id })
     }
+
+    @Test fun fetchRelatedFallsBackWhenNativeRelatedItemsAreAlreadyExcluded() = runBlocking {
+        val seenTrack = TrackItem("seen1", "Seen Song", "Artist", "https://www.youtube.com/watch?v=seen1", 200)
+        val targets = mutableListOf<String>()
+        val repo = ExtractorRepository(
+            newPipeRelated = { listOf(seenTrack) },
+        ) { target, _ ->
+            targets.add(target)
+            if (target.contains("list=RD")) {
+                """{"id":"fresh1","title":"Fresh Song","uploader":"Artist","url":"https://www.youtube.com/watch?v=fresh1","duration":210}"""
+            } else {
+                ""
+            }
+        }
+        val result = repo.fetchRelated(anchor, excludeIds = setOf("seen1"))
+        assertEquals(listOf("fresh1"), result.map { it.id })
+        assertTrue(targets.any { it.contains("list=RD") })
+    }
 }
