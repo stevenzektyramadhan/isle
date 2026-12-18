@@ -179,4 +179,104 @@ class MediaTransportTest {
         assertNull(seen[1].header("Cookie"))
         assertNull(seen[1].header("Proxy-Authorization"))
     }
+
+    @Test fun truncatedNonChunkedResponseThrowsEofInsteadOfReturningEndOfInput() {
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val raw = object : ResponseBody() {
+                private val bytes = "abcd".toByteArray()
+                private val buffer = okio.Buffer().write(bytes)
+                override fun contentType(): MediaType? = null
+                override fun contentLength(): Long = 10L
+                override fun source(): BufferedSource = buffer
+            }
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(raw)
+                .build()
+        }.build()
+        val upstream = OkHttpHttpDataSource.Factory(client).createDataSource()
+        assertEquals(10L, upstream.open(spec()))
+        val buf = ByteArray(10)
+        assertEquals(4, upstream.read(buf, 0, buf.size))
+        try {
+            upstream.read(buf, 4, 6)
+            fail("truncated non-chunked response must fail instead of returning clean EOF")
+        } catch (error: androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+            assertTrue(error.cause is java.io.EOFException)
+        } finally {
+            upstream.close()
+        }
+    }
+
+    @Test fun chunkedSourceRetriesTransientIoAndTruncatedChunkFromExactPosition() {
+        val data = "abcdefghij"
+        var chunk2Attempts = 0
+        var chunk3Attempts = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val match = Regex("bytes=(\\d+)-(\\d+)").matchEntire(request.header("Range")!!)!!
+            val start = match.groupValues[1].toInt()
+            val end = minOf(match.groupValues[2].toInt(), data.lastIndex)
+            when (start) {
+                4 -> {
+                    chunk2Attempts++
+                    if (chunk2Attempts == 1) throw IOException("transient reset")
+                }
+                8 -> {
+                    chunk3Attempts++
+                    if (chunk3Attempts == 1) {
+                        return@addInterceptor response(request, 206, data.substring(8, 9), "bytes 8-9/${data.length}")
+                    }
+                }
+            }
+            response(request, 206, data.substring(start, end + 1), "bytes $start-$end/${data.length}")
+        }.build()
+        val chunked = ChunkedHttpDataSource(
+            OkHttpHttpDataSource.Factory(client).createDataSource(),
+            chunkBytes = 4L,
+            maxChunkRetries = 2,
+            retryDelayMs = { 0L },
+        )
+        assertEquals(10L, chunked.open(spec()))
+        assertEquals(data, readAll(chunked))
+        chunked.close()
+        assertEquals(2, chunk2Attempts)
+        assertEquals(2, chunk3Attempts)
+    }
+
+    @Test fun chunkedSourceDoesNotRetryHttp403() {
+        var chunk2Calls = 0
+        val data = "abcdefghij"
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val match = Regex("bytes=(\\d+)-(\\d+)").matchEntire(request.header("Range")!!)!!
+            val start = match.groupValues[1].toInt()
+            val end = minOf(match.groupValues[2].toInt(), data.lastIndex)
+            if (start >= 4) {
+                chunk2Calls++
+                return@addInterceptor response(request, 403, "")
+            }
+            response(request, 206, data.substring(start, end + 1), "bytes $start-$end/${data.length}")
+        }.build()
+        val chunked = ChunkedHttpDataSource(
+            OkHttpHttpDataSource.Factory(client).createDataSource(),
+            chunkBytes = 4L,
+            maxChunkRetries = 2,
+            retryDelayMs = { 0L },
+        )
+        assertEquals(10L, chunked.open(spec()))
+        try {
+            readAll(chunked)
+            fail("403 must not succeed")
+        } catch (error: androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+            assertEquals(403, error.responseCode)
+        } finally {
+            chunked.close()
+        }
+        assertEquals(1, chunk2Calls)
+    }
 }

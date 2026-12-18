@@ -10,6 +10,10 @@
     <string name="status_unsupported_message">Gunakan judul lagu atau tautan YouTube/Spotify.</string>
     <string name="status_private_link_title">Tautan tidak diizinkan</string>
     <string name="status_private_link_message">Alamat jaringan lokal atau privat diblokir.</string>
+    <string name="status_content_unavailable_title">Video tidak tersedia</string>
+    <string name="status_content_unavailable_message">Lagu ini sudah dihapus, privat, atau dibatasi di YouTube.</string>
+    <string name="status_bot_blocked_title">Dibatasi sementara oleh YouTube</string>
+    <string name="status_bot_blocked_message">YouTube meminta verifikasi pada jaringan ini. Coba ganti jaringan atau ulangi nanti.</string>
     <string name="status_playback_failed_title">Gagal memutar</string>
     <string name="status_playback_failed_message">Lagu tidak bisa dimuat sekarang.</string>
     <string name="status_background_required_title">Pemutaran terhenti</string>

@@ -20,14 +20,53 @@ private const val STREAM_FORMAT = "ba[ext=m4a][protocol^=http]/ba[ext=mp3][proto
 private const val DATA_SAVER_STREAM_FORMAT = "ba[abr<=80][protocol^=http]/wa[protocol^=http]/ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]"
 private const val MAX_AUTOPLAY_DURATION_SECS = 12 * 60L
 
-enum class StreamStrategy(val clients: String) {
-    NEWPIPE(""),
-    ANDROID_WEB("android,web"),
-    VISIONOS_DEFAULT("visionos,default"),
+enum class StreamStrategy(val clients: String, val diagnosticLabel: String) {
+    NEWPIPE("", "newpipe"),
+    VISIONOS_DEFAULT("visionos,default", "visionos"),
+    ANDROID_VR("android_vr", "android_vr"),
 }
 
 data class ResolvedStream(val stream: StreamInfo, val strategy: StreamStrategy) {
-    val finalStrategy: Boolean get() = strategy == StreamStrategy.VISIONOS_DEFAULT
+    val finalStrategy: Boolean get() = strategy == StreamStrategy.ANDROID_VR
+}
+
+internal fun classifyExtractionReason(error: Throwable): String? {
+    val typeReason = when (error::class.simpleName) {
+        "SignInConfirmNotBotException" -> "bot"
+        "AgeRestrictedContentException" -> "age"
+        "PrivateContentException" -> "private"
+        "PaidContentException" -> "members"
+        "GeographicRestrictionException" -> "geo"
+        "AccountTerminatedException" -> "removed"
+        else -> null
+    }
+    return typeReason ?: classifyExtractionReasonMessage(error.message)
+}
+
+internal fun classifyExtractionReasonMessage(message: String?): String? {
+    val text = message?.lowercase(java.util.Locale.ROOT) ?: return null
+    return when {
+        "age-restricted" in text || "confirm your age" in text -> "age"
+        "not a bot" in text || "confirm you're not a bot" in text || "confirm that you're not a bot" in text || "sign in to confirm" in text -> "bot"
+        "private video" in text || "this video is private" in text -> "private"
+        "members-only" in text || "channel's members" in text || "join this channel" in text -> "members"
+        "not available in your country" in text || "not available in client's country" in text || "made this video available in your country" in text -> "geo"
+        "has been removed" in text || "copyright claim" in text || "no longer available due to" in text || "account associated with this video has been terminated" in text || "deleted" in text -> "removed"
+        "video unavailable" in text || "this video is unavailable" in text || "this video is not available" in text || "content isn't available" in text -> "unavailable"
+        "page needs to be reloaded" in text -> "reload"
+        "requested format is not available" in text || "only images are available" in text || "no video formats found" in text -> "no_format"
+        "http error 429" in text || "too many requests" in text -> "http_429"
+        "http error 403" in text || "forbidden" in text -> "http_403"
+        "live event will begin" in text || "premieres in" in text -> "live"
+        "unable to resolve" in text || "failed to resolve" in text || "temporary failure in name resolution" in text || "timed out" in text || "connection reset" in text || "network is unreachable" in text || "eof occurred" in text -> "network"
+        else -> null
+    }
+}
+
+private fun errorForReason(reason: String?): ExtractorError? = when (reason) {
+    "bot", "http_429" -> ExtractorError.BotBlocked
+    "removed", "unavailable", "private", "age", "members", "geo" -> ExtractorError.ContentUnavailable
+    else -> null
 }
 
 class ExtractorRepository private constructor(
@@ -252,11 +291,12 @@ class ExtractorRepository private constructor(
             lastStreamDiagnostic = if (error is ExtractorError.PrivateNetwork) {
                 "track:${InputClassifier.lastPrivateDetail ?: "private"}"
             } else {
-                "track:${error::class.simpleName ?: "err"}"
+                "track:${error.diagnosticName}"
             }
             throw error
         }
         val isYtSearchTarget = track.originalUrl.startsWith("ytsearch1:")
+        var newPipeSemanticError: ExtractorError? = null
         if (!finalOnly && !skipNewPipe && (isYouTubeUrl(track.originalUrl) || isYtSearchTarget)) {
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
@@ -282,27 +322,38 @@ class ExtractorRepository private constructor(
             catch (error: Exception) {
                 if (!currentCoroutineContext().isActive) outcome = Timing.Outcome.CANCELLED
                 currentCoroutineContext().ensureActive()
-                diagnostics.add("newpipe=${error::class.simpleName ?: "err"}")
+                val reason = classifyExtractionReason(error)
+                val name = (error as? ExtractorError)?.diagnosticName ?: error::class.simpleName ?: "err"
+                diagnostics.add("newpipe=$name${reason?.let { "($it)" } ?: ""}")
+                newPipeSemanticError = errorForReason(reason)
             }
             finally { timing.record(Timing.Stage.STREAM_NEWPIPE, outcome, started) }
         }
         val formatSpec = if (quality == AudioQuality.DATA_SAVER) DATA_SAVER_STREAM_FORMAT else STREAM_FORMAT
         val common = listOf("-j", "-f", formatSpec, "--no-playlist")
         var lastError: ExtractorError? = null
+        var semanticError: ExtractorError? = null
         // finalOnly is the one remaining strategy after an initial playback 403.
-        val strategies = if (finalOnly) listOf(StreamStrategy.VISIONOS_DEFAULT) else listOf(StreamStrategy.ANDROID_WEB, StreamStrategy.VISIONOS_DEFAULT)
+        val strategies = if (finalOnly) listOf(StreamStrategy.ANDROID_VR) else listOf(StreamStrategy.VISIONOS_DEFAULT, StreamStrategy.ANDROID_VR)
         for (strategy in strategies) {
             val stage = when (strategy) {
                 StreamStrategy.NEWPIPE -> error("NewPipe is resolved separately")
-                StreamStrategy.ANDROID_WEB -> Timing.Stage.STREAM_PRIMARY
-                StreamStrategy.VISIONOS_DEFAULT -> Timing.Stage.STREAM_FINAL
+                StreamStrategy.VISIONOS_DEFAULT -> Timing.Stage.STREAM_PRIMARY
+                StreamStrategy.ANDROID_VR -> Timing.Stage.STREAM_FINAL
             }
-            val label = if (strategy == StreamStrategy.ANDROID_WEB) "android" else "visionos"
+            val label = strategy.diagnosticLabel
             val started = timing.start()
             var outcome = Timing.Outcome.ERROR
+            var runReason: String? = null
             try {
-                val stream = parseStreamJson(run(track.originalUrl, common + listOf("--extractor-args", "youtube:player_client=${strategy.clients}")))
-                if (stream != null && (strategy == StreamStrategy.ANDROID_WEB || !stream.url.contains("c=TVHTML5"))) {
+                val stream = parseStreamJson(
+                    run(
+                        track.originalUrl,
+                        common + listOf("--extractor-args", "youtube:player_client=${strategy.clients}"),
+                        onFailureReason = { runReason = it },
+                    ),
+                )
+                if (stream != null && !stream.url.contains("c=TVHTML5")) {
                     withContext(Dispatchers.IO) { InputClassifier.validateStreamUrl(stream.url) }
                     outcome = Timing.Outcome.SUCCESS
                     lastStreamDiagnostic = null
@@ -313,12 +364,32 @@ class ExtractorRepository private constructor(
             } catch (error: CancellationException) { outcome = Timing.Outcome.CANCELLED; throw error }
             catch (error: ExtractorError) {
                 lastError = error
-                diagnostics.add("$label=${error::class.simpleName ?: "err"}")
+                if (error == ExtractorError.BotBlocked || error == ExtractorError.ContentUnavailable) {
+                    if (semanticError == null || error == ExtractorError.BotBlocked) {
+                        semanticError = error
+                    }
+                }
+                val suffix = runReason?.takeIf { reason ->
+                    !reason.equals(error.diagnosticName, ignoreCase = true) &&
+                        !(error == ExtractorError.BotBlocked && reason == "bot") &&
+                        !(error == ExtractorError.ContentUnavailable && reason == "unavailable")
+                }?.let { "($it)" }.orEmpty()
+                diagnostics.add("$label=${error.diagnosticName}$suffix")
             }
             finally { timing.record(stage, outcome, started) }
         }
         lastStreamDiagnostic = diagnostics.joinToString(";").takeIf { it.isNotEmpty() }
-        throw lastError ?: ExtractorError.NoResults
+        val resolvedError = when {
+            lastError == ExtractorError.MissingBinary ||
+                lastError == ExtractorError.PrivateNetwork ||
+                lastError == ExtractorError.Timeout ||
+                lastError == ExtractorError.BotBlocked ||
+                lastError == ExtractorError.ContentUnavailable -> lastError
+            semanticError != null -> semanticError
+            lastError == ExtractorError.Failed && newPipeSemanticError != null -> newPipeSemanticError
+            else -> lastError ?: ExtractorError.NoResults
+        }
+        throw resolvedError
     }
 
     private fun isYouTubeUrl(raw: String): Boolean {
@@ -326,7 +397,11 @@ class ExtractorRepository private constructor(
         return host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true
     }
 
-    private suspend fun run(target: String, args: List<String>): String {
+    private suspend fun run(
+        target: String,
+        args: List<String>,
+        onFailureReason: ((String?) -> Unit)? = null,
+    ): String {
         onInitRequested?.invoke()
         timing.measure(Timing.Stage.INIT_WAIT) {
             if (!isAvailable()) throw ExtractorError.MissingBinary
@@ -346,7 +421,9 @@ class ExtractorRepository private constructor(
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 timing.extractionException(error)
-                throw ExtractorError.Failed
+                val reason = classifyExtractionReason(error)
+                onFailureReason?.invoke(reason)
+                throw errorForReason(reason) ?: ExtractorError.Failed
             }
         } ?: run { timing.extractionTimeout(); throw ExtractorError.Timeout }
     }

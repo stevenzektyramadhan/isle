@@ -89,10 +89,13 @@ class PlayerEngine internal constructor(private val context: Context) {
             sessionBridge.beginTransition(metadata)
             if (player.playWhenReady) player.playWhenReady = false
         }
-        override fun install(track: TrackItem, stream: ResolvedStream, generation: Long) = installStream(track, stream, generation)
+        override fun install(track: TrackItem, stream: ResolvedStream, generation: Long) = installStream(track, stream, generation, 0L)
+        override fun install(track: TrackItem, stream: ResolvedStream, generation: Long, startPositionMillis: Long) =
+            installStream(track, stream, generation, startPositionMillis)
         override fun play(ready: Boolean) { android.util.Log.i("IsleTrace", "output play=$ready"); player.playWhenReady = ready; sessionBridge.endTransition() }
         override fun stop() { android.util.Log.i("IsleTrace", "output stop"); foregroundStartBlocked = false; finishReadyTiming(Timing.Outcome.CANCELLED); sessionBridge.endTransition(notifyListeners = false); player.stop(); player.clearMediaItems() }
         override fun seekTo(seconds: Long) { player.seekTo(seconds.coerceAtMost(Long.MAX_VALUE / 1000) * 1000) }
+        override fun seekToMillis(millis: Long) { player.seekTo(millis.coerceAtLeast(0L)) }
         override fun setVolume(volume: Float) { player.volume = volume }
     }, settings = DataStoreSettings(context))
     val state: StateFlow<PlayerState> = coordinator.state
@@ -122,8 +125,23 @@ class PlayerEngine internal constructor(private val context: Context) {
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 android.util.Log.i("IsleTrace", "state=$playbackState")
-                if (playbackState == Player.STATE_READY) { finishReadyTiming(Timing.Outcome.SUCCESS); recovery.ready(player.currentMediaItem?.mediaId); coordinator.ready(mediaGeneration) }
-                if (playbackState == Player.STATE_ENDED) coordinator.ended(mediaGeneration)
+                if (playbackState == Player.STATE_READY) {
+                    finishReadyTiming(Timing.Outcome.SUCCESS)
+                    recovery.ready(player.currentMediaItem?.mediaId)
+                    coordinator.ready(mediaGeneration)
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    val mediaId = player.currentMediaItem?.mediaId
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }
+                    val plan = recovery.recoverPrematureEnd(mediaGeneration, mediaId, pos, dur)
+                    if (plan != null) {
+                        android.util.Log.w("IsleTrace", "premature_end pos_ms=$pos dur_ms=$dur -> refreshing")
+                        coordinator.recoverPlayback(mediaGeneration, mediaId, plan)
+                    } else {
+                        coordinator.ended(mediaGeneration)
+                    }
+                }
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (player.playerError !== error) return
@@ -132,7 +150,12 @@ class PlayerEngine internal constructor(private val context: Context) {
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
                 val detail = safePlayerErrorDetail(error, status)
                 val mediaId = player.currentMediaItem?.mediaId
-                coordinator.playerError(mediaGeneration, mediaId, detail) { recovery.retry(mediaGeneration, mediaId, status) }
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 }
+                val recoverableIo = isRecoverableMidStreamIoError(error)
+                coordinator.playerErrorPlan(mediaGeneration, mediaId, detail) {
+                    recovery.recoverError(mediaGeneration, mediaId, status, recoverableIo, pos, dur)
+                }
             }
         })
         scope.launch { coordinator.availability(extractor.isAvailable()) }
@@ -166,7 +189,7 @@ class PlayerEngine internal constructor(private val context: Context) {
         if (command == PlayerCommand.Stop) disconnect()
     }
 
-    private fun installStream(track: TrackItem, resolved: ResolvedStream, current: Long) {
+    private fun installStream(track: TrackItem, resolved: ResolvedStream, current: Long, startPositionMillis: Long = 0L) {
         foregroundStartBlocked = false
         finishReadyTiming(Timing.Outcome.CANCELLED)
         val factory = OkHttpHttpDataSource.Factory(streamClient)
@@ -184,8 +207,13 @@ class PlayerEngine internal constructor(private val context: Context) {
             .setMediaMetadata(metadataBuilder.build()).build()
         mediaGeneration = current
         recovery.start(track, current, mediaId, resolved.finalStrategy)
-        player.setMediaSource(ProgressiveMediaSource.Factory(ChunkedHttpDataSource.Factory(factory)).createMediaSource(item))
+        val mediaSource = ProgressiveMediaSource.Factory(ChunkedHttpDataSource.Factory(factory)).createMediaSource(item)
         readyStarted = Timing.android.start()
+        if (startPositionMillis > 0L) {
+            player.setMediaSource(mediaSource, startPositionMillis)
+        } else {
+            player.setMediaSource(mediaSource)
+        }
         player.prepare()
     }
 
@@ -293,5 +321,19 @@ class PlayerEngine internal constructor(private val context: Context) {
         }
     }
 
+    private fun isRecoverableMidStreamIoError(error: PlaybackException): Boolean {
+        if (generateSequence(error.cause) { it.cause }.any { it is UnsafeSpotifyAddress }) return false
+        return error.errorCode in RECOVERABLE_IO_ERROR_CODES
+    }
+
     fun release() { check(Looper.myLooper() == Looper.getMainLooper()); finishReadyTiming(Timing.Outcome.CANCELLED); coordinator.release(); scope.cancel(); disconnect(); player.release() }
+
+    companion object {
+        private val RECOVERABLE_IO_ERROR_CODES = setOf(
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+        )
+    }
 }

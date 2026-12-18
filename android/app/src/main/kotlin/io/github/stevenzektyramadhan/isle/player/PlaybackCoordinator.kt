@@ -17,9 +17,14 @@ internal interface PlaybackOutput {
     suspend fun connect()
     fun prepareTransition(track: TrackItem? = null) { stop() }
     fun install(track: TrackItem, stream: ResolvedStream, generation: Long)
+    fun install(track: TrackItem, stream: ResolvedStream, generation: Long, startPositionMillis: Long) {
+        install(track, stream, generation)
+        if (startPositionMillis > 0L) seekToMillis(startPositionMillis)
+    }
     fun play(ready: Boolean)
     fun stop()
     fun seekTo(seconds: Long) = Unit
+    fun seekToMillis(millis: Long) = seekTo(millis / 1000L)
     fun setVolume(volume: Float) = Unit
 }
 
@@ -51,6 +56,7 @@ internal class PlaybackCoordinator(
     private var pendingInputGeneration: Long? = null
     private var pendingEndGeneration: Long? = null
     private var restoredPosition: Long? = null
+    private var pendingResumeMillis: Long? = null
     private var timerJob: Job? = null
     private var historyGeneration = -1L
     private var lastProgressSaveMillis = 0L
@@ -210,7 +216,7 @@ internal class PlaybackCoordinator(
 
     fun progressMillis(positionMillis: Long, durationMillis: Long?) {
         if (!acceptsInstalled(installedGeneration)) return
-        if (restoredPosition != null) return
+        if (restoredPosition != null || pendingResumeMillis != null) return
         val durationSecs = durationMillis?.takeIf { it > 0 }?.div(1000L)
             ?: state.value.currentTrack?.durationSecs?.takeIf { it > 0 }
         val maxMillis = durationMillis?.takeIf { it > 0 }
@@ -376,6 +382,7 @@ internal class PlaybackCoordinator(
 
     fun ready(current: Long) {
         if (acceptsInstalled(current)) {
+            pendingResumeMillis = null
             queue.activationSucceeded()
             restoredPosition?.let { position -> output.seekTo(position.coerceIn(0, mutablePosition.value.durationSecs ?: Long.MAX_VALUE)); restoredPosition = null }
         }
@@ -414,6 +421,8 @@ internal class PlaybackCoordinator(
                     ExtractorError.MissingBinary -> error.message ?: "yt-dlp is unavailable"
                     ExtractorError.Timeout -> error.message ?: "Request timed out"
                     ExtractorError.PrivateNetwork -> error.message ?: "Private network addresses are not allowed"
+                    ExtractorError.ContentUnavailable -> error.message ?: "This video is unavailable on YouTube"
+                    ExtractorError.BotBlocked -> error.message ?: "YouTube temporarily blocked this network"
                     else -> "Playback failed"
                 }
                 halt(message, detail ?: extractor.lastStreamDiagnostic)
@@ -422,32 +431,59 @@ internal class PlaybackCoordinator(
         }
     }
 
-    fun playerError(current: Long, mediaId: String?, detail: String? = null, recoveryTrack: () -> TrackItem?) {
+    fun playerError(current: Long, mediaId: String?, detail: String? = null, recoveryTrack: () -> TrackItem?) =
+        playerErrorPlan(current, mediaId, detail) {
+            recoveryTrack()?.let { RecoveryPlan(it, RecoveryMode.STARTUP_ALTERNATE, 0L) }
+        }
+
+    fun playerErrorPlan(current: Long, mediaId: String?, detail: String? = null, recoveryPlan: () -> RecoveryPlan?) {
         if (!acceptsInstalled(current) || pendingInputGeneration != null || mediaId == null || mediaId == consumedErrorMediaId) return
         consumedErrorMediaId = mediaId
-        val track = recoveryTrack()
-        if (track == null) activationFailed(current, detail = detail) else retry(track, current)
+        val plan = recoveryPlan()
+        if (plan == null) activationFailed(current, detail = detail)
+        else retry(plan.track, current, plan.mode, plan.resumePositionMillis)
     }
 
-    fun retry(track: TrackItem, current: Long) {
+    fun recoverPlayback(current: Long, mediaId: String?, plan: RecoveryPlan) {
+        if (!acceptsInstalled(current) || pendingInputGeneration != null || mediaId == null || mediaId == consumedErrorMediaId) return
+        consumedErrorMediaId = mediaId
+        retry(plan.track, current, plan.mode, plan.resumePositionMillis)
+    }
+
+    fun retry(
+        track: TrackItem,
+        current: Long,
+        mode: RecoveryMode = RecoveryMode.STARTUP_ALTERNATE,
+        resumePositionMillis: Long = 0L,
+    ) {
         if (!acceptsInstalled(current) || pendingInputGeneration != null) return
         val retryGeneration = generation
         val fromNewPipe = installedStrategy == StreamStrategy.NEWPIPE
         job?.cancel()
         pendingActivation = Activation(track, origin)
+        pendingResumeMillis = if (mode == RecoveryMode.MID_STREAM_REFRESH) resumePositionMillis.takeIf { it > 0L } else null
         if (playWhenReady) output.prepareTransition(track)
         publish(true, "Retrying playback…")
         job = scope.launch {
             try {
-                val stream = extractor.resolveStream(track, finalOnly = !fromNewPipe, skipNewPipe = fromNewPipe, quality = state.value.audioQuality)
+                val stream = if (mode == RecoveryMode.MID_STREAM_REFRESH) {
+                    extractor.resolveStream(track, finalOnly = false, skipNewPipe = false, quality = state.value.audioQuality)
+                } else {
+                    extractor.resolveStream(track, finalOnly = !fromNewPipe, skipNewPipe = fromNewPipe, quality = state.value.audioQuality)
+                }
                 if (retryGeneration != generation) return@launch
                 installedGeneration = retryGeneration
                 installedStrategy = stream.strategy
-                output.install(track, stream, retryGeneration)
+                output.install(track, stream, retryGeneration, resumePositionMillis)
                 output.play(playWhenReady)
                 pendingActivation = null
                 publish(false)
-            } catch (error: ExtractorError) { if (retryGeneration == generation) activationFailed(retryGeneration, error) }
+            } catch (error: ExtractorError) {
+                if (retryGeneration == generation) {
+                    pendingResumeMillis = null
+                    activationFailed(retryGeneration, error)
+                }
+            }
         }
     }
 
@@ -521,7 +557,7 @@ internal class PlaybackCoordinator(
 
     private fun invalidatePreparation() { prefetch?.cancel(); prefetch = null; preparedRadio = null; preparation.invalidate() }
     private fun acceptsInstalled(current: Long) = current >= 0 && current == installedGeneration && (current == generation || current == retainedInstalledGeneration)
-    private fun invalidate(keepRestoredPosition: Boolean = false): Long { if (!keepRestoredPosition) restoredPosition = null; generation++; retainedInstalledGeneration = null; pendingActivation = null; pendingInputGeneration = null; pendingEndGeneration = null; job?.cancel(); invalidatePreparation(); return generation }
+    private fun invalidate(keepRestoredPosition: Boolean = false): Long { if (!keepRestoredPosition) restoredPosition = null; pendingResumeMillis = null; generation++; retainedInstalledGeneration = null; pendingActivation = null; pendingInputGeneration = null; pendingEndGeneration = null; job?.cancel(); invalidatePreparation(); return generation }
     private fun setSleepTimer(preset: SleepTimerPreset) {
         cancelSleepTimer()
         val deadline = preset.minutes?.let { nowMillis() + it * 60_000 }
@@ -545,7 +581,7 @@ internal class PlaybackCoordinator(
         return "service:$causeName"
     }
 
-    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false) }; mutablePosition.value = PlaybackPosition(); publish(false, message, detail) }
+    private fun halt(message: String?, detail: String? = null) { installedGeneration = -1L; installedStrategy = null; retainedInstalledGeneration = null; pendingActivation = null; pendingResumeMillis = null; playWhenReady = false; output.stop(); mutableState.update { it.copy(isPlaying = false) }; mutablePosition.value = PlaybackPosition(); publish(false, message, detail) }
     private fun publish(loading: Boolean, message: String? = null, detail: String? = null, persist: Boolean = true) {
         mutableState.update { it.copy(currentTrack = queue.current, queue = Collections.unmodifiableList(queue.queue), history = Collections.unmodifiableList(queue.history), autoplayAnchor = queue.anchor, autoplayFetched = queue.autoplayFetched, isLoading = loading, statusMessage = message, statusDetail = detail) }
         if (persist) saveSession()
