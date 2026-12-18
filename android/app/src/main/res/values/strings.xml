@@ -10,6 +10,10 @@
     <string name="status_unsupported_message">Use a song title or a YouTube or Spotify link.</string>
     <string name="status_private_link_title">Link not allowed</string>
     <string name="status_private_link_message">Local or private network addresses are blocked.</string>
+    <string name="status_content_unavailable_title">Video unavailable</string>
+    <string name="status_content_unavailable_message">This song was removed, made private, or restricted on YouTube.</string>
+    <string name="status_bot_blocked_title">Temporarily blocked by YouTube</string>
+    <string name="status_bot_blocked_message">YouTube requested verification on this network. Switch networks or try again later.</string>
     <string name="status_playback_failed_title">Could not play</string>
     <string name="status_playback_failed_message">This song could not be loaded right now.</string>
     <string name="status_background_required_title">Playback interrupted</string>

@@ -6,6 +6,8 @@ enum class PlayerStatusCode {
     NO_TRACKS_FOUND,
     UNSUPPORTED_INPUT,
     PRIVATE_NETWORK_BLOCKED,
+    CONTENT_UNAVAILABLE,
+    BOT_BLOCKED,
     PLAYBACK_FAILED,
     BACKGROUND_REQUIRED,
     AUTOPLAY_STOPPED,
@@ -22,6 +24,8 @@ fun classifyPlayerStatus(message: String): PlayerStatus {
         "No tracks found" -> PlayerStatusCode.NO_TRACKS_FOUND
         "This input is not supported yet" -> PlayerStatusCode.UNSUPPORTED_INPUT
         "Private network addresses are not allowed" -> PlayerStatusCode.PRIVATE_NETWORK_BLOCKED
+        "This video is unavailable on YouTube" -> PlayerStatusCode.CONTENT_UNAVAILABLE
+        "YouTube temporarily blocked this network" -> PlayerStatusCode.BOT_BLOCKED
         "Extraction failed", "Stream failed", "Playback failed", "Playback service unavailable", "Playback service disconnected", "Autoplay lookup failed", "Playback stopped: repeated errors" -> PlayerStatusCode.PLAYBACK_FAILED
         "Background playback unavailable; open Isle and try again" -> PlayerStatusCode.BACKGROUND_REQUIRED
         "Autoplay disabled", "Autoplay exhausted" -> PlayerStatusCode.AUTOPLAY_STOPPED

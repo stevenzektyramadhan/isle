@@ -10,6 +10,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.HttpUtil
 import io.github.stevenzektyramadhan.isle.data.extractor.SharedHttpClient
 import io.github.stevenzektyramadhan.isle.data.extractor.SpotifyDns
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.Proxy
@@ -212,7 +213,16 @@ internal class OkHttpHttpDataSource private constructor(
                 HttpDataSource.HttpDataSourceException.TYPE_READ,
             )
         }
-        if (read == -1) return C.RESULT_END_OF_INPUT
+        if (read == -1) {
+            if (bytesRemaining != C.LENGTH_UNSET.toLong() && bytesRemaining > 0L) {
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    EOFException("Unexpected end of stream"),
+                    activeSpec,
+                    HttpDataSource.HttpDataSourceException.TYPE_READ,
+                )
+            }
+            return C.RESULT_END_OF_INPUT
+        }
         if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
             bytesRemaining -= read
         }

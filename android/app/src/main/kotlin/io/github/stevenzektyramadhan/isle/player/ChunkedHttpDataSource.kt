@@ -17,6 +17,8 @@ import java.io.IOException
 internal class ChunkedHttpDataSource(
     private val upstream: HttpDataSource,
     private val chunkBytes: Long = DEFAULT_CHUNK_BYTES,
+    private val maxChunkRetries: Int = DEFAULT_MAX_CHUNK_RETRIES,
+    private val retryDelayMs: (Int) -> Long = { attempt -> attempt * 250L },
 ) : DataSource {
 
     class Factory(
@@ -62,26 +64,57 @@ internal class ChunkedHttpDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (!chunked) return upstream.read(buffer, offset, length)
+        var chunkRetries = 0
         while (true) {
-            if (chunkRemaining <= 0L) {
-                if (nextPosition >= totalEnd) return C.RESULT_END_OF_INPUT
-                upstream.close()
-                val nextSize = minOf(chunkBytes, totalEnd - nextPosition)
-                val nextSpec = baseSpec!!.buildUpon().setPosition(nextPosition).setLength(nextSize).build()
-                val opened = upstream.open(nextSpec)
-                if (upstream.responseCode != 206 || parseContentRangeTotal(upstream.responseHeaders) != totalEnd || opened !in 1L..nextSize) {
+            try {
+                if (chunkRemaining <= 0L) {
+                    if (nextPosition >= totalEnd) return C.RESULT_END_OF_INPUT
                     upstream.close()
-                    throw IOException("Invalid chunk response")
+                    val nextSize = minOf(chunkBytes, totalEnd - nextPosition)
+                    val nextSpec = baseSpec!!.buildUpon().setPosition(nextPosition).setLength(nextSize).build()
+                    val opened = upstream.open(nextSpec)
+                    if (upstream.responseCode != 206 || parseContentRangeTotal(upstream.responseHeaders) != totalEnd || opened !in 1L..nextSize) {
+                        upstream.close()
+                        throw IOException("Invalid chunk response")
+                    }
+                    chunkRemaining = opened
                 }
-                chunkRemaining = opened
+                val toRead = minOf(length.toLong(), chunkRemaining).toInt()
+                val read = upstream.read(buffer, offset, toRead)
+                if (read == C.RESULT_END_OF_INPUT) throw IOException("Truncated chunk response")
+                nextPosition += read
+                chunkRemaining -= read
+                return read
+            } catch (error: IOException) {
+                upstream.close()
+                chunkRemaining = 0L
+                if (!isRetryableChunkFailure(error) || chunkRetries >= maxChunkRetries) throw error
+                chunkRetries++
+                val delayMs = retryDelayMs(chunkRetries)
+                if (delayMs > 0L) {
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw error
+                    }
+                }
             }
-            val toRead = minOf(length.toLong(), chunkRemaining).toInt()
-            val read = upstream.read(buffer, offset, toRead)
-            if (read == C.RESULT_END_OF_INPUT) throw IOException("Truncated chunk response")
-            nextPosition += read
-            chunkRemaining -= read
-            return read
         }
+    }
+
+    private fun isRetryableChunkFailure(error: IOException): Boolean {
+        if (Thread.currentThread().isInterrupted) return false
+        if (error.message == "Invalid chunk response") return false
+        for (cause in generateSequence<Throwable>(error) { it.cause }) {
+            if (cause is HttpDataSource.InvalidResponseCodeException) {
+                return cause.responseCode == 408 || cause.responseCode == 429 || cause.responseCode >= 500
+            }
+            if (cause is io.github.stevenzektyramadhan.isle.data.extractor.UnsafeSpotifyAddress) {
+                return false
+            }
+        }
+        return true
     }
 
     override fun getUri(): Uri? = upstream.uri
@@ -104,5 +137,6 @@ internal class ChunkedHttpDataSource(
 
     companion object {
         const val DEFAULT_CHUNK_BYTES = 512L * 1024L
+        const val DEFAULT_MAX_CHUNK_RETRIES = 2
     }
 }

@@ -5,6 +5,8 @@ import io.github.stevenzektyramadhan.isle.Timing
 import io.github.stevenzektyramadhan.isle.model.AudioQuality
 import io.github.stevenzektyramadhan.isle.model.TrackItem
 import io.github.stevenzektyramadhan.isle.model.StreamInfo
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
@@ -53,7 +55,7 @@ class ExtractorRepositoryTest {
                 if (failure) throw IllegalStateException("secret")
                 StreamInfo("http://127.0.0.1/private", null)
             }) { _, _ -> calls++; """{"url":"https://8.8.8.8/fallback"}""" }
-            assertEquals(StreamStrategy.ANDROID_WEB, repository.resolveStream(anchor).strategy)
+            assertEquals(StreamStrategy.VISIONOS_DEFAULT, repository.resolveStream(anchor).strategy)
             assertEquals(1, calls)
         }
     }
@@ -117,7 +119,7 @@ class ExtractorRepositoryTest {
     @Test fun streamFallbackRecordsBothAttemptsWithoutInputOrExceptionDetails() = runBlocking {
         val lines = mutableListOf<String>()
         val repository = ExtractorRepository(Timing({ 10L }, lines::add)) { _, args ->
-            if (args.any { it.contains("android,web") }) throw ExtractorError.Failed
+            if (args.any { it.contains("visionos,default") }) throw ExtractorError.Failed
             """{"url":"https://8.8.8.8/stream?token=secret"}"""
         }
 
@@ -131,7 +133,7 @@ class ExtractorRepositoryTest {
         ), lines)
     }
 
-    @Test fun androidStreamIsPreferredAndLeavesAlternateAvailable() = runBlocking {
+    @Test fun visionosStreamIsPreferredAndLeavesAlternateAvailable() = runBlocking {
         val clients = mutableListOf<String>()
         val repository = ExtractorRepository { _, args ->
             val client = args.last().substringAfter("player_client=")
@@ -139,18 +141,18 @@ class ExtractorRepositoryTest {
             """{"url":"https://8.8.8.8/$client"}"""
         }
         val resolved = repository.resolveStream(anchor)
-        assertEquals("https://8.8.8.8/android,web", resolved.stream.url)
+        assertEquals("https://8.8.8.8/visionos,default", resolved.stream.url)
         assertFalse(resolved.finalStrategy)
-        assertEquals(listOf("android,web"), clients)
+        assertEquals(listOf("visionos,default"), clients)
     }
 
-    @Test fun androidExtractionFailureOrEmptyResultUsesVisionosAlternate() = runBlocking {
+    @Test fun visionosExtractionFailureOrEmptyResultUsesAndroidVrAlternate() = runBlocking {
         for (failure in listOf(ExtractorError.Timeout, ExtractorError.Failed, null)) {
             val clients = mutableListOf<String>()
             val repository = ExtractorRepository { _, args ->
                 val client = args.last().substringAfter("player_client=")
                 clients.add(client)
-                if (client == "android,web") {
+                if (client == "visionos,default") {
                     if (failure != null) throw failure
                     "{}"
                 } else """{"url":"https://8.8.8.8/alternate"}"""
@@ -158,11 +160,11 @@ class ExtractorRepositoryTest {
             val resolved = repository.resolveStream(anchor)
             assertEquals("https://8.8.8.8/alternate", resolved.stream.url)
             assertTrue(resolved.finalStrategy)
-            assertEquals(listOf("android,web", "visionos,default"), clients)
+            assertEquals(listOf("visionos,default", "android_vr"), clients)
         }
     }
 
-    @Test fun finalOnlyNeverReentersAndroidStrategy() = runBlocking {
+    @Test fun finalOnlyNeverReentersVisionosStrategy() = runBlocking {
         val clients = mutableListOf<String>()
         val repository = ExtractorRepository { _, args ->
             val client = args.last().substringAfter("player_client=")
@@ -170,17 +172,21 @@ class ExtractorRepositoryTest {
             """{"url":"https://8.8.8.8/$client"}"""
         }
         val resolved = repository.resolveStream(anchor, finalOnly = true)
-        assertEquals("https://8.8.8.8/visionos,default", resolved.stream.url)
+        assertEquals("https://8.8.8.8/android_vr", resolved.stream.url)
         assertTrue(resolved.finalStrategy)
-        assertEquals(listOf("visionos,default"), clients)
+        assertEquals(listOf("android_vr"), clients)
     }
 
-    @Test fun tvhtml5IsAcceptedOnlyFromAndroidStrategy() = runBlocking {
+    @Test fun tvhtml5IsRejectedFromAllYtDlpStrategies() = runBlocking {
         val repository = ExtractorRepository { _, _ -> """{"url":"https://8.8.8.8/stream?c=TVHTML5"}""" }
-        assertEquals("https://8.8.8.8/stream?c=TVHTML5", repository.resolveStream(anchor).stream.url)
+        try {
+            repository.resolveStream(anchor)
+            fail("visionos TVHTML5 stream must be rejected")
+        } catch (_: ExtractorError.NoResults) { }
+        assertTrue(repository.lastStreamDiagnostic.orEmpty().contains("visionos=tvhtml5;android_vr=tvhtml5"))
         try {
             repository.resolveStream(anchor, finalOnly = true)
-            fail("visionos TVHTML5 stream must be rejected")
+            fail("android_vr TVHTML5 stream must be rejected")
         } catch (_: ExtractorError.NoResults) { }
     }
 
@@ -256,7 +262,7 @@ broken
         assertEquals("https://www.youtube.com/watch?v=abc123", resolved.single().originalUrl)
     }
 
-    @Test fun skipNewPipeTriesAndroidWebBeforeVisionosAndRecordsSafeDiagnostics() = runBlocking {
+    @Test fun skipNewPipeTriesVisionosBeforeAndroidVrAndRecordsSafeDiagnostics() = runBlocking {
         val clients = mutableListOf<String>()
         val repository = ExtractorRepository(newPipe = { throw IllegalStateException("https://secret.example/token") }) { _, args ->
             val client = args.last().substringAfter("player_client=")
@@ -267,11 +273,11 @@ broken
             repository.resolveStream(anchor)
             fail("expected timeout")
         } catch (_: ExtractorError.Timeout) { }
-        assertEquals(listOf("android,web", "visionos,default"), clients)
+        assertEquals(listOf("visionos,default", "android_vr"), clients)
         val diag = repository.lastStreamDiagnostic.orEmpty()
         assertTrue(diag.contains("newpipe=IllegalStateException"))
-        assertTrue(diag.contains("android=Timeout"))
         assertTrue(diag.contains("visionos=Timeout"))
+        assertTrue(diag.contains("android_vr=Timeout"))
         assertFalse(diag.contains("secret.example"))
 
         clients.clear()
@@ -281,8 +287,8 @@ broken
             """{"url":"https://8.8.8.8/$client"}"""
         }
         val retried = recovering.resolveStream(anchor, finalOnly = false, skipNewPipe = true)
-        assertEquals(StreamStrategy.ANDROID_WEB, retried.strategy)
-        assertEquals(listOf("android,web"), clients)
+        assertEquals(StreamStrategy.VISIONOS_DEFAULT, retried.strategy)
+        assertEquals(listOf("visionos,default"), clients)
         assertNull(recovering.lastStreamDiagnostic)
     }
 
@@ -374,7 +380,7 @@ broken
             """{"url":"https://8.8.8.8/ytdlp-spotify"}"""
         }
         val fallback = fallbackRepo.resolveStream(TrackItem("sp1", "Song", "Artist", "ytsearch1:Song Artist Official Audio", 210))
-        assertEquals(StreamStrategy.ANDROID_WEB, fallback.strategy)
+        assertEquals(StreamStrategy.VISIONOS_DEFAULT, fallback.strategy)
         assertEquals("https://8.8.8.8/ytdlp-spotify", fallback.stream.url)
         assertEquals(1, ytDlpCalls)
     }
@@ -405,5 +411,88 @@ broken
         val result = repo.fetchRelated(anchor, excludeIds = setOf("seen1"))
         assertEquals(listOf("fresh1"), result.map { it.id })
         assertTrue(targets.any { it.contains("list=RD") })
+    }
+
+    @Test fun newPipeContentNotAvailableFallsBackToAndroidVrWhenVisionosFails() = runBlocking {
+        val clients = mutableListOf<String>()
+        val repository = ExtractorRepository(newPipe = {
+            throw ContentNotAvailableException("Video unavailable")
+        }) { _, args ->
+            val client = args.last().substringAfter("player_client=")
+            clients.add(client)
+            if (client == "visionos,default") throw ExtractorError.Failed
+            """{"url":"https://8.8.8.8/android_vr"}"""
+        }
+        val resolved = repository.resolveStream(anchor)
+        assertEquals(StreamStrategy.ANDROID_VR, resolved.strategy)
+        assertTrue(resolved.finalStrategy)
+        assertNull(repository.lastStreamDiagnostic)
+        assertEquals(listOf("visionos,default", "android_vr"), clients)
+    }
+
+    @Test fun unavailableVideoSurfacesContentUnavailableWithSafeDiagnostics() = runBlocking {
+        val repository = ExtractorRepository(newPipe = {
+            throw ContentNotAvailableException("This video has been removed by the uploader https://secret.example/id")
+        }) { _, _ -> throw ExtractorError.Failed }
+        try {
+            repository.resolveStream(anchor)
+            fail("expected ContentUnavailable")
+        } catch (_: ExtractorError.ContentUnavailable) { }
+        val diag = repository.lastStreamDiagnostic.orEmpty()
+        assertEquals("newpipe=ContentNotAvailableException(removed);visionos=Failed;android_vr=Failed", diag)
+        assertFalse(diag.contains("secret.example"))
+    }
+
+    @Test fun botBlockedAndReasonClassifierArePrivacySafe() = runBlocking {
+        assertEquals("bot", classifyExtractionReason(SignInConfirmNotBotException("https://secret.example/watch?v=123")))
+        assertEquals("bot", classifyExtractionReasonMessage("Sign in to confirm you're not a bot https://secret.example/abc"))
+        assertEquals("age", classifyExtractionReasonMessage("Sign in to confirm your age"))
+        assertEquals("private", classifyExtractionReasonMessage("This video is private"))
+        assertEquals("members", classifyExtractionReasonMessage("Join this channel to get access to members-only content"))
+        assertEquals("geo", classifyExtractionReasonMessage("The uploader has not made this video available in your country"))
+        assertEquals("removed", classifyExtractionReasonMessage("Video has been removed due to a copyright claim"))
+        assertEquals("unavailable", classifyExtractionReasonMessage("This video is unavailable"))
+        assertEquals("reload", classifyExtractionReasonMessage("The page needs to be reloaded"))
+        assertEquals("no_format", classifyExtractionReasonMessage("Requested format is not available"))
+        assertEquals("http_429", classifyExtractionReasonMessage("HTTP Error 429: Too Many Requests"))
+        assertEquals("http_403", classifyExtractionReasonMessage("HTTP Error 403: Forbidden"))
+        assertEquals("network", classifyExtractionReasonMessage("Failed to resolve 'www.youtube.com'"))
+        assertNull(classifyExtractionReasonMessage("arbitrary error with https://secret.example/token"))
+
+        assertEquals(
+            mapOf(
+                ExtractorError.EmptyInput to "EmptyInput",
+                ExtractorError.PrivateNetwork to "PrivateNetwork",
+                ExtractorError.MissingBinary to "MissingBinary",
+                ExtractorError.Timeout to "Timeout",
+                ExtractorError.NoResults to "NoResults",
+                ExtractorError.Unsupported to "Unsupported",
+                ExtractorError.Failed to "Failed",
+                ExtractorError.ContentUnavailable to "ContentUnavailable",
+                ExtractorError.BotBlocked to "BotBlocked",
+            ),
+            listOf(
+                ExtractorError.EmptyInput,
+                ExtractorError.PrivateNetwork,
+                ExtractorError.MissingBinary,
+                ExtractorError.Timeout,
+                ExtractorError.NoResults,
+                ExtractorError.Unsupported,
+                ExtractorError.Failed,
+                ExtractorError.ContentUnavailable,
+                ExtractorError.BotBlocked,
+            ).associateWith { it.diagnosticName },
+        )
+
+        val botRepo = ExtractorRepository(newPipe = {
+            throw SignInConfirmNotBotException("Sign in to confirm you're not a bot https://secret.example/watch?v=123")
+        }) { _, _ -> throw ExtractorError.Failed }
+        try {
+            botRepo.resolveStream(anchor)
+            fail("expected BotBlocked")
+        } catch (_: ExtractorError.BotBlocked) { }
+        val diag = botRepo.lastStreamDiagnostic.orEmpty()
+        assertEquals("newpipe=SignInConfirmNotBotException(bot);visionos=Failed;android_vr=Failed", diag)
+        assertFalse(diag.contains("secret.example"))
     }
 }

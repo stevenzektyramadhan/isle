@@ -204,11 +204,16 @@ class PlaybackCoordinatorTest {
     private suspend fun PlaybackCoordinator.settled() = withTimeout(5_000) { state.first { !it.isLoading } }
     private class Output : PlaybackOutput {
         val installed = mutableListOf<String>()
+        val startPositionsMillis = mutableListOf<Long>()
         var playing = false
         val seeks = mutableListOf<Long>()
         var appliedVolume = 1f
         override suspend fun connect() = Unit
         override fun install(track: TrackItem, stream: ResolvedStream, generation: Long) { installed.add(track.id) }
+        override fun install(track: TrackItem, stream: ResolvedStream, generation: Long, startPositionMillis: Long) {
+            startPositionsMillis.add(startPositionMillis)
+            super.install(track, stream, generation, startPositionMillis)
+        }
         override fun play(ready: Boolean) { playing = ready }
         override fun stop() { playing = false }
         override fun seekTo(seconds: Long) { seeks.add(seconds) }
@@ -882,6 +887,8 @@ class PlaybackCoordinatorTest {
             ExtractorError.Timeout to "Request timed out",
             ExtractorError.MissingBinary to "yt-dlp is unavailable",
             ExtractorError.PrivateNetwork to "Private network addresses are not allowed",
+            ExtractorError.ContentUnavailable to "This video is unavailable on YouTube",
+            ExtractorError.BotBlocked to "YouTube temporarily blocked this network",
             ExtractorError.Failed to "Playback failed",
         )) {
             val source = ExtractorRepository { _, args ->
@@ -915,7 +922,7 @@ class PlaybackCoordinatorTest {
             val gen = coordinator.generation
             coordinator.playerError(gen, "1", "exo:http_403") { track }
             coordinator.settled()
-            assertEquals(listOf("android,web"), clients)
+            assertEquals(listOf("visionos,default"), clients)
             coordinator.playerError(gen, "2", "exo:timeout") { null }
             coordinator.settled()
             assertEquals("Playback failed", coordinator.state.value.statusMessage)
@@ -1219,6 +1226,108 @@ class PlaybackCoordinatorTest {
             assertEquals(listOf("a", "b", "c"), output.installed)
             assertEquals(2, relatedCalls)
             assertTrue(output.playing)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun autoAdvancedTrackRecoversMidStreamErrorAtCurrentPositionInsteadOfSkipping() = runBlocking {
+        var newPipeCalls = 0
+        val source = ExtractorRepository(
+            newPipe = { url ->
+                newPipeCalls++
+                StreamInfo("https://8.8.8.8/np-$newPipeCalls-${url.substringAfter("v=")}", null)
+            },
+        ) { target, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/ytdlp"}"""
+                "--playlist-end" in args -> tracks("a" to "Alpha", "b" to "Beta", "c" to "Gamma")
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        val recovery = PlaybackRecovery()
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("https://youtube.com/playlist?list=abc"))
+            coordinator.settled()
+            assertEquals("a", coordinator.state.value.currentTrack?.id)
+            val genA = coordinator.generation
+            recovery.start(coordinator.state.value.currentTrack!!, genA, "m1", false)
+            recovery.ready("m1")
+            coordinator.ready(genA)
+
+            // Auto-advance to B (Origin.Automatic)
+            coordinator.ended(genA)
+            coordinator.settled()
+            val trackB = coordinator.state.value.currentTrack!!
+            assertEquals("b", trackB.id)
+            val genB = coordinator.generation
+            recovery.start(trackB, genB, "m2", false)
+            recovery.ready("m2")
+            coordinator.ready(genB)
+            coordinator.progressMillis(95_000L, 240_000L)
+
+            // Mid-stream 403 after ready must refresh B at 95s instead of skipping to C.
+            coordinator.playerErrorPlan(genB, "m2", "exo:http_403") {
+                recovery.recoverError(genB, "m2", 403, recoverableIoError = false, positionMillis = 95_000L, durationMillis = 240_000L)
+            }
+            coordinator.settled()
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+            assertEquals(listOf("a", "b", "b"), output.installed)
+            assertEquals(95_000L, output.startPositionsMillis.last())
+            assertTrue(output.playing)
+            assertNull(coordinator.state.value.statusMessage)
+            // Confirm scrubber did not flicker to 0 before ready(), and resumes normal updates after ready().
+            coordinator.progressMillis(0L, 240_000L)
+            assertEquals(95L, coordinator.position.value.elapsedSecs)
+            coordinator.ready(genB)
+            coordinator.progressMillis(96_000L, 240_000L)
+            assertEquals(96L, coordinator.position.value.elapsedSecs)
+        } finally { coordinator.release() }
+    }
+
+    @Test fun prematureEndRecoveryResumesCurrentTrackBeforeAllowingAdvance() = runBlocking {
+        val source = ExtractorRepository(
+            newPipe = { url -> StreamInfo("https://8.8.8.8/np-${url.substringAfter("v=")}", null) },
+        ) { _, args ->
+            when {
+                "-f" in args -> """{"url":"https://8.8.8.8/ytdlp"}"""
+                "--playlist-end" in args -> tracks("a" to "Alpha", "b" to "Beta", "c" to "Gamma")
+                else -> track("a", "Alpha")
+            }
+        }
+        val output = Output()
+        val coordinator = PlaybackCoordinator(source, this, output)
+        val recovery = PlaybackRecovery()
+        try {
+            coordinator.dispatch(PlayerCommand.SubmitInput("https://youtube.com/playlist?list=abc"))
+            coordinator.settled()
+            val genA = coordinator.generation
+            coordinator.ready(genA)
+            coordinator.ended(genA)
+            coordinator.settled()
+
+            val trackB = coordinator.state.value.currentTrack!!
+            assertEquals("b", trackB.id)
+            val genB = coordinator.generation
+            recovery.start(trackB, genB, "m2", false)
+            recovery.ready("m2")
+            coordinator.ready(genB)
+
+            val plan = recovery.recoverPrematureEnd(genB, "m2", 60_000L, 240_000L)!!
+            coordinator.recoverPlayback(genB, "m2", plan)
+            coordinator.settled()
+            assertEquals("b", coordinator.state.value.currentTrack?.id)
+            assertEquals(60_000L, output.startPositionsMillis.last())
+            assertTrue(output.playing)
+
+            // When refreshed stream ends naturally (or anti-loop rejects refresh), ended() advances to C.
+            recovery.start(trackB, genB, "m3", false)
+            recovery.ready("m3")
+            coordinator.ready(genB)
+            assertNull(recovery.recoverPrematureEnd(genB, "m3", 61_000L, 240_000L))
+            coordinator.ended(genB)
+            coordinator.settled()
+            assertEquals("c", coordinator.state.value.currentTrack?.id)
         } finally { coordinator.release() }
     }
 }

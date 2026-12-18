@@ -11,14 +11,16 @@ sealed interface InputKind {
     data class SpotifyUrl(val value: String) : InputKind
 }
 
-sealed class ExtractorError(message: String) : Exception(message) {
-    data object EmptyInput : ExtractorError("Input is empty")
-    data object PrivateNetwork : ExtractorError("Private network addresses are not allowed")
-    data object MissingBinary : ExtractorError("yt-dlp is unavailable")
-    data object Timeout : ExtractorError("Request timed out")
-    data object NoResults : ExtractorError("No tracks found")
-    data object Unsupported : ExtractorError("This input is not supported yet")
-    data object Failed : ExtractorError("Extraction failed")
+sealed class ExtractorError(message: String, val diagnosticName: String) : Exception(message) {
+    data object EmptyInput : ExtractorError("Input is empty", "EmptyInput")
+    data object PrivateNetwork : ExtractorError("Private network addresses are not allowed", "PrivateNetwork")
+    data object MissingBinary : ExtractorError("yt-dlp is unavailable", "MissingBinary")
+    data object Timeout : ExtractorError("Request timed out", "Timeout")
+    data object NoResults : ExtractorError("No tracks found", "NoResults")
+    data object Unsupported : ExtractorError("This input is not supported yet", "Unsupported")
+    data object Failed : ExtractorError("Extraction failed", "Failed")
+    data object ContentUnavailable : ExtractorError("This video is unavailable on YouTube", "ContentUnavailable")
+    data object BotBlocked : ExtractorError("YouTube temporarily blocked this network", "BotBlocked")
 }
 
 object InputClassifier {

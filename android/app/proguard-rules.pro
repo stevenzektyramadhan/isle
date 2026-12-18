@@ -19,6 +19,9 @@
 }
 -dontwarn com.fasterxml.jackson.databind.**
 
+# Preserve domain ExtractorError names for diagnostics
+-keep class io.github.stevenzektyramadhan.isle.domain.ExtractorError** { *; }
+
 # kotlinx.serialization
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.SerializationKt

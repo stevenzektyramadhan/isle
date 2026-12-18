@@ -16,12 +16,23 @@ class StatusTest {
             "Playback service disconnected", "Background playback unavailable; open Isle and try again",
             "Autoplay lookup failed", "Playback stopped: repeated errors", "Autoplay disabled",
             "Autoplay exhausted", "yt-dlp update failed",
+            "This video is unavailable on YouTube", "YouTube temporarily blocked this network",
         )
         messages.forEach { assertNull("$it should not become fallback detail", mapStatus(it).detail) }
         assertEquals(setOf(StatusAction.Settings), mapStatus(messages[0]).actions)
         assertEquals(setOf(StatusAction.Dismiss, StatusAction.Retry), mapStatus(messages[1]).actions)
         assertEquals(StatusSeverity.Info, mapStatus(messages[2]).severity)
         assertEquals(setOf(StatusAction.Dismiss, StatusAction.Retry), mapStatus("Background playback unavailable; open Isle and try again").actions)
+
+        val unavailable = mapStatus("This video is unavailable on YouTube")
+        assertEquals(PlayerStatusCode.CONTENT_UNAVAILABLE, PlayerState(statusMessage = "This video is unavailable on YouTube").status?.code)
+        assertEquals(StatusSeverity.Error, unavailable.severity)
+        assertEquals(setOf(StatusAction.Dismiss, StatusAction.Retry), unavailable.actions)
+
+        val botBlocked = mapStatus("YouTube temporarily blocked this network")
+        assertEquals(PlayerStatusCode.BOT_BLOCKED, PlayerState(statusMessage = "YouTube temporarily blocked this network").status?.code)
+        assertEquals(StatusSeverity.Error, botBlocked.severity)
+        assertEquals(setOf(StatusAction.Dismiss, StatusAction.Retry), botBlocked.actions)
     }
 
     @Test

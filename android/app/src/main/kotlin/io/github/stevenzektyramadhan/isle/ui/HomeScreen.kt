@@ -416,7 +416,12 @@ fun HomeScreen(
                                                 if (StatusAction.Retry in status.actions && (state.player.currentTrack != null || state.input.isNotBlank())) {
                                                     IsleTextButton(
                                                         onClick = {
-                                                            if (state.player.currentTrack != null && (state.input.isBlank() || activeStatus.code == PlayerStatusCode.BACKGROUND_REQUIRED || activeStatus.code == PlayerStatusCode.PLAYBACK_FAILED)) {
+                                                            if (state.player.currentTrack != null && (state.input.isBlank() || activeStatus.code in setOf(
+                                                                    PlayerStatusCode.BACKGROUND_REQUIRED,
+                                                                    PlayerStatusCode.PLAYBACK_FAILED,
+                                                                    PlayerStatusCode.CONTENT_UNAVAILABLE,
+                                                                    PlayerStatusCode.BOT_BLOCKED,
+                                                                ))) {
                                                                 onDismissStatus()
                                                                 onCommand(PlayerCommand.Play)
                                                             } else {
